@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
@@ -90,6 +91,14 @@ export function explainActionError(err: unknown, target: string | undefined): Er
   }
   const headline = log[0] ?? raw;
   return new Error(headline.length > 400 ? `${headline.slice(0, 400)}…` : headline);
+}
+
+/** Playwright records with an ffmpeg build of its own, which it does not download by itself. */
+export function explainCastError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (!/requires ffmpeg|ms-playwright.*ffmpeg/s.test(raw)) return raw;
+  const { version } = createRequire(import.meta.url)("playwright-core/package.json") as { version: string };
+  return `recording a browser needs Playwright's ffmpeg, a small one-time download. Run \`npx playwright-core@${version} install ffmpeg\`, then try again.`;
 }
 
 /** A failed goto, without the call log, and with the likely cause for the common network errors. */
@@ -657,7 +666,7 @@ export class BrowserSession {
     } catch (err) {
       // Usually the page was mid-navigation. Without a retry a viewer who connected at that
       // moment would see nothing until something else happened to nudge the screencast.
-      this.castError = err instanceof Error ? err.message : String(err);
+      this.castError = explainCastError(err);
       if (this.castRetries++ < 3) setTimeout(() => void this.syncCast(), 500);
       return;
     }

@@ -398,3 +398,10 @@ test("one call can fill a whole form, and says how far it got when a step fails"
   await client.close();
   await mgr.remove(session);
 });
+
+test("a missing recorder says what to run, without playwright's banner", async () => {
+  const { explainCastError } = await import("../src/browser.js");
+  const raw = "screencast.start: Executable doesn't exist at /home/x/.cache/ms-playwright/ffmpeg-1011/ffmpeg-linux\n║ Video rendering requires ffmpeg binary. ║";
+  assert.match(explainCastError(new Error(raw)), /^recording a browser needs .* `npx playwright-core@\d+\.\d+\.\d+ install ffmpeg`/);
+  assert.equal(explainCastError(new Error("page closed")), "page closed");
+});

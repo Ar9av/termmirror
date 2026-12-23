@@ -25,11 +25,15 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
+      # With the npm that comes with Node: newer ones skip dependencies' install scripts, and
+      # node-pty has to be compiled here for the tests to run.
+      - run: npm ci
+      # What recording a browser needs; Chrome itself is already on the runner.
+      - run: npx playwright-core install ffmpeg
+      - run: npm test
+
       # npm 11.5.1+ is required for trusted publishing.
       - run: npm install -g npm@latest
 
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
-
-      - run: npm publish --access public
+      # Built and tested above; no need for prepublishOnly to do it again.
+      - run: npm publish --access public --ignore-scripts

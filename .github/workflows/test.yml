@@ -22,4 +22,6 @@ jobs:
           node-version: ${{ matrix.node }}
       # Compiles node-pty, which has no prebuilt binding for Linux.
       - run: npm ci
+      # What recording a browser needs; Chrome itself is already on the runner.
+      - run: npx playwright-core install ffmpeg
       - run: npm test

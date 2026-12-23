@@ -30,6 +30,7 @@
   },
   "files": [
     "dist/src/index.js",
+    "dist/THIRD-PARTY-LICENSES.txt",
     "public",
     "scripts/fix-pty-permissions.mjs"
   ],

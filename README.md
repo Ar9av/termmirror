@@ -254,6 +254,9 @@ than an event stream, so it writes a `.webm`, renders with `ffmpeg` alone, and i
 turns on Playwright's action overlay, so the video shows a cursor moving to each click and
 highlights what it hit, rather than a page that changes for no visible reason.
 
+Capturing a browser uses Playwright's own small ffmpeg build, a one-time download. If it is
+missing, `start_recording` says so and gives the command: `npx playwright-core install ffmpeg`.
+
 Neither binary ships with termmirror. Without them `stop_recording` still returns the `.cast`
 along with a note on how to install what was missing, so a recording is never lost to a
 missing renderer. Recordings are also finalized automatically when the process exits or the
