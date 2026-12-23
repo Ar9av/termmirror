@@ -134,9 +134,10 @@ export class Session {
   /**
    * The last finalized recording. A program that exits on its own ends its own recording
    * (see onExit), so by the time stop_recording is called there is no recorder left — but
-   * the .cast on disk is complete and still worth rendering.
+   * the .cast on disk is complete and still worth rendering. A promise, because the file is
+   * still being closed for a moment after that, and whoever asks then has to wait for it.
    */
-  private lastRecording: RecordingResult | null = null;
+  private lastRecording: Promise<RecordingResult> | null = null;
   /** Set when the emulator refuses or fails to apply output — see flush(). */
   private emulatorError: string | null = null;
 
@@ -369,8 +370,7 @@ export class Session {
     const recorder = this.recorder;
     if (!recorder) return this.lastRecording;
     this.recorder = null;
-    this.lastRecording = await recorder.stop();
-    return this.lastRecording;
+    return (this.lastRecording = recorder.stop());
   }
 
   onData(listener: (chunk: string) => void) {

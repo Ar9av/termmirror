@@ -78,10 +78,9 @@ test("a recording is finalized when the process exits on its own", async () => {
   const castPath = s.startRecording(path.join(tmp, "exit.cast"));
   s.write("exit 0\r");
   await s.waitIdle(300, 5000);
-  // onExit finalizes asynchronously.
-  for (let i = 0; i < 20 && s.recording; i++) await new Promise((r) => setTimeout(r, 50));
-
   assert.equal(s.recording, null, "exit should stop the recording");
+  // The file is still being closed at this point; asking for it has to wait until it is whole.
+  assert.equal((await s.stopRecording())?.castPath, castPath);
   const { header, events } = readCast(castPath);
   assert.equal(header.version, 2);
   assert.match(events.map((e) => e[2]).join(""), /process exited with code 0/);
