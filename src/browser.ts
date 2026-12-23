@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 import { compilePattern, type WaitResult } from "./session.js";
 
 export interface BrowserOptions {
@@ -162,6 +162,8 @@ export class BrowserSession {
   private newDownloads: string[] = [];
   /** The last dialog the page raised and what was done with it, reported once then cleared. */
   private lastDialog: string | null = null;
+  /** Someone clicked or typed in the web view and the agent has not been told yet. */
+  private humanActed = false;
   /** How the dialog raised by the action now running should be answered. */
   private dialogAction: "accept" | "dismiss" = "dismiss";
   private dialogText: string | undefined;
@@ -233,6 +235,8 @@ export class BrowserSession {
     // never downloads a browser of its own.
     const launch = { channel: "chrome", headless: opts.headless ?? false };
 
+    // Loaded on demand: playwright is a large module and most sessions are terminals.
+    const { chromium } = await import("playwright-core");
     let context: BrowserContext;
     let browser: Browser | null = null;
     try {
@@ -379,6 +383,10 @@ export class BrowserSession {
     }
     // Things that happened to the page rather than in it, and would otherwise be invisible in
     // a tree of elements. Each is reported once, on the next look at the page.
+    if (this.humanActed) {
+      notes.push("a person clicked or typed on this page since you last looked");
+      this.humanActed = false;
+    }
     if (this.lastDialog) {
       notes.push(this.lastDialog);
       this.lastDialog = null;
@@ -525,6 +533,7 @@ export class BrowserSession {
    */
   async input(msg: { type: string; x?: number; y?: number; dy?: number; key?: string; text?: string }) {
     if (!this.alive) return;
+    if (msg.type !== "wheel") this.humanActed = true;
     const px = (f: number) => f * this.width;
     const py = (f: number) => f * this.height;
 
@@ -673,6 +682,7 @@ export class BrowserSession {
       kind: "browser" as const,
       command: this.alive ? this.page.url() : "(closed)",
       url: this.alive ? this.page.url() : null,
+      busy: false,
       width: this.width,
       height: this.height,
       alive: this.alive,

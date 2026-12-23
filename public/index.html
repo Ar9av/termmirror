@@ -2,163 +2,268 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Agent terminals</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>termmirror</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23211e1a'/><path d='M8 10l6 6-6 6' fill='none' stroke='%23f2a65a' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/><path d='M18 22h6' stroke='%23efe9df' stroke-width='3' stroke-linecap='round'/></svg>" />
 <link rel="stylesheet" href="/xterm.css" />
 <style>
-  :root { color-scheme: dark; --bg:#111318; --panel:#181b22; --line:#272b35; --fg:#d8dee9; --dim:#7c8595; --accent:#7aa2f7; }
-  * { box-sizing: border-box; }
-  body { margin:0; height:100vh; display:flex; background:var(--bg); color:var(--fg);
-         font:13px/1.5 ui-sans-serif,-apple-system,Segoe UI,sans-serif; }
-  aside { width:250px; flex:none; border-right:1px solid var(--line); background:var(--panel);
-          display:flex; flex-direction:column; }
-  aside h1 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim);
-             margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
-  #list { overflow-y:auto; flex:1; }
-  .item { padding:10px 16px; border-bottom:1px solid var(--line); cursor:pointer; }
-  .item:hover { background:#1e222b; }
-  .item.active { background:#1e2430; box-shadow:inset 3px 0 0 var(--accent); }
-  .item .id { font-weight:600; }
-  .item .cmd { color:var(--dim); font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
-               font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#5ac27a; margin-right:6px; }
-  .dot.dead { background:#6b7280; }
-  main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  header { padding:10px 16px; border-bottom:1px solid var(--line); color:var(--dim);
-           display:flex; gap:12px; align-items:center; white-space:nowrap; }
-  header b { color:var(--fg); flex:none; }
-  header span { flex:none; }
-  header .path { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
-  #term { flex:1; min-height:0; padding:8px 10px; }
-  #term.browser { padding:0; display:flex; background:#0b0d11; }
-  #screen { margin:auto; max-width:100%; max-height:100%; display:block; cursor:default;
-            outline:none; image-rendering:auto; }
-  .empty { margin:auto; color:var(--dim); }
+  :root {
+    color-scheme: dark;
+    --ground:#191714; --rail:#1e1c18; --lift:#29261f; --screen:#121110; --line:#322e27;
+    --text:#efe9df; --soft:#a69e90; --faint:#8a8274;
+    --busy:#f2a65a; --idle:#7fb58a; --rec:#ee6a5b;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; height:100dvh; display:grid; grid-template-columns:272px minmax(0,1fr);
+         background:var(--ground); color:var(--text);
+         font:13px/1.45 ui-sans-serif, -apple-system, "Segoe UI", sans-serif; }
+
+  nav { background:var(--rail); border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
+  nav h1 { margin:0; padding:18px 18px 14px; font-size:14px; font-weight:600; letter-spacing:-.01em; }
+  #list { flex:1; overflow-y:auto; padding:0 8px 8px; display:flex; flex-direction:column; gap:2px; }
+
+  .item { all:unset; box-sizing:border-box; cursor:pointer; padding:9px 10px; border-radius:8px; flex:none;
+          display:grid; grid-template-columns:8px minmax(0,1fr) auto; column-gap:10px; align-items:baseline; }
+  .item:hover { background:color-mix(in srgb, var(--lift) 60%, transparent); }
+  .item[aria-current=true] { background:var(--lift); }
+  .item:focus-visible, #shot:focus-visible { outline:2px solid var(--busy); outline-offset:-2px; }
+  .name, .where { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .name { font-weight:500; }
+  .where { grid-column:2 / -1; color:var(--faint); font:11.5px/1.5 var(--mono); }
+  .state { color:var(--soft); font-size:12px; }
+
+  .dot { flex:none; width:8px; height:8px; border-radius:50%; background:var(--idle); align-self:center; }
+  .dot.busy { background:var(--busy); animation:breathe 1.4s ease-in-out infinite; }
+  .dot.ended { background:none; border:1.5px solid var(--faint); }
+  @keyframes breathe { 50% { opacity:.35; } }
+  @media (prefers-reduced-motion:reduce) { .dot.busy { animation:none; } }
+
+  main { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  header { display:flex; align-items:center; gap:10px; padding:0 20px; height:52px; flex:none; white-space:nowrap; }
+  header .name { flex:0 1 auto; font-size:14px; }
+  header .where { flex:0 1 auto; min-width:0; }
+  header .push { flex:1; }
+  header .meta { color:var(--faint); font-size:12px; font-variant-numeric:tabular-nums; flex:none; }
+  .rec { color:var(--rec); font-size:12px; flex:none; }
+  .rec::before { content:""; display:inline-block; width:7px; height:7px; margin-right:6px; border-radius:50%; background:currentColor; }
+
+  /* The terminal keeps the size the agent gave it and the type scales to fit, so both of them
+     are always looking at exactly the same screen. */
+  #stage { flex:1; min-height:0; margin:0 20px 20px; display:grid; place-items:start; overflow:auto; }
+  #frame { background:var(--screen); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  #frame:focus-within { border-color:#5a5142; }
+  #frame.term { padding:12px 14px; }
+  #frame.ended { opacity:.72; }
+  #frame .xterm-viewport { background:transparent !important; scrollbar-width:none; }
+  #frame .xterm-viewport::-webkit-scrollbar { display:none; }
+  #shot { display:block; cursor:default; outline:none; }
+
+  #note { margin:0 20px 12px; padding:9px 12px; border-radius:8px; background:var(--lift); color:var(--soft); }
+  #empty { max-width:44ch; padding:24px; place-self:center; }
+  #empty h2 { margin:0 0 6px; font-size:17px; font-weight:600; letter-spacing:-.01em; }
+  #empty p { margin:0 0 14px; color:var(--soft); }
+  #empty code { display:block; padding:12px 14px; border-radius:8px; background:var(--screen);
+                border:1px solid var(--line); font:12.5px/1.5 var(--mono); }
+
+  @media (max-width:760px) {
+    body { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+    nav { border-right:0; border-bottom:1px solid var(--line); }
+    nav h1, .item .where { display:none; }
+    #list { flex-direction:row; overflow:auto hidden; padding:8px; }
+    .item { max-width:62vw; }
+    header { padding:0 12px; height:44px; }
+    header .where, header .hint { display:none; }
+    #stage { margin:0 8px 8px; }
+  }
 </style>
 </head>
 <body>
-<aside>
-  <h1>Sessions</h1>
-  <div id="list"></div>
-</aside>
+<nav aria-label="Sessions"><h1>termmirror</h1><div id="list"></div></nav>
 <main>
-  <header id="head"><span class="empty">Pick a session</span></header>
-  <div id="term"></div>
+  <header id="head" hidden>
+    <span class="dot"></span><span class="name"></span><span class="where"></span>
+    <span class="push"></span>
+    <span class="rec" hidden>Recording</span>
+    <span class="meta hint"></span><span class="meta size"></span>
+  </header>
+  <div id="note" role="status" hidden></div>
+  <div id="stage">
+    <div id="empty" hidden>
+      <h2>No sessions yet</h2>
+      <p>Terminals and browsers your agent opens show up here, live. Ask it for something like:</p>
+      <code>Open a terminal and start the dev server</code>
+    </div>
+    <div id="frame" hidden></div>
+  </div>
 </main>
 
 <script src="/xterm.js"></script>
 <script>
-const listEl = document.getElementById('list');
-const headEl = document.getElementById('head');
-let term, ws, current = null, screen = null;
+const $ = (sel, el = document) => el.querySelector(sel);
+const list = $('#list'), head = $('#head'), stage = $('#stage'), frame = $('#frame'), note = $('#note');
+const THEME = {
+  background:'#121110', foreground:'#e6dfd3', cursor:'#f2a65a', cursorAccent:'#121110', selectionBackground:'#5a4a3580',
+  black:'#2b2822', red:'#ee6a5b', green:'#8dbf8b', yellow:'#e8b75c', blue:'#7da7d9', magenta:'#c792c0', cyan:'#76b8b3', white:'#d6cec0',
+  brightBlack:'#8a8274', brightRed:'#ff8a7a', brightGreen:'#a8d8a4', brightYellow:'#f7cd7d', brightBlue:'#9fc3ee', brightMagenta:'#deb0d8', brightCyan:'#97d3cd', brightWhite:'#fbf7ef',
+};
+
+let sessions = [], current = null, term = null, shot = null, ws = null, retry = 0, offline = false;
+
+const send = msg => { if (ws?.readyState === 1) ws.send(JSON.stringify(msg)); };
+// The end of a path is the part that tells sessions apart.
+const tidy = p => p.replace(/^\/(?:Users|home)\/[^/]+/, '~').replace(/^.+(\/[^/]+\/[^/]+\/[^/]+)$/, '…$1');
+function look(s) {
+  if (s.kind === 'browser') {
+    let host = ''; try { host = new URL(s.url).host; } catch {}
+    return { name: host || 'Browser', where: s.url || '', size: `${s.width} × ${s.height}` };
+  }
+  // Shells title their window with the directory, which the second line already says.
+  const command = s.command.replace(/^\S*\//, '');
+  return { name: s.title && !/[~\/]/.test(s.title) ? s.title : command, where: tidy(s.cwd), size: `${s.cols} × ${s.rows}` };
+}
+const stateOf = s => !s.alive ? 'ended' : s.busy ? 'busy' : 'idle';
+const stateText = s => s.alive ? (s.busy ? 'Working' : '') : s.exitCode ? `Exit ${s.exitCode}` : 'Ended';
+
+/* ---- the screen ---- */
 
 function fit() {
-  if (!term) return;
-  const el = document.getElementById('term');
-  // xterm's own cell metrics aren't exposed without the fit addon; measure a row instead.
-  const row = el.querySelector('.xterm-rows > div');
-  const cellH = row ? row.getBoundingClientRect().height : 17;
-  const cellW = row && row.firstChild ? row.getBoundingClientRect().width / Math.max(term.cols, 1) : 8;
-  const cols = Math.max(20, Math.floor((el.clientWidth - 20) / (cellW || 8)));
-  const rows = Math.max(5, Math.floor((el.clientHeight - 16) / (cellH || 17)));
-  if (cols !== term.cols || rows !== term.rows) {
-    term.resize(cols, rows);
-    send({ type: 'resize', cols, rows });
+  const box = { w: stage.clientWidth, h: stage.clientHeight };
+  if (shot) {
+    if (!shot.naturalWidth) return;
+    const k = Math.min((box.w - 2) / shot.naturalWidth, (box.h - 2) / shot.naturalHeight);
+    shot.style.width = shot.naturalWidth * k + 'px';
+    shot.style.height = shot.naturalHeight * k + 'px';
+  } else if (term) {
+    // Cells round to whole pixels, so size does not scale exactly: estimate, then step down.
+    const over = () => { const r = $('.xterm-screen', frame).getBoundingClientRect(); return Math.max(r.width / (box.w - 30), r.height / (box.h - 26)); };
+    let size = Math.min(18, Math.max(6, Math.floor(term.options.fontSize / over() * 2) / 2));
+    term.options.fontSize = size;
+    while (over() > 1 && size > 6) term.options.fontSize = size -= 0.5;
   }
-}
-
-function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); }
-
-// A browser session mirrors as JPEG frames in an <img>; clicks and keys go back to the same
-// page the agent is driving, the way typing into a terminal session does.
-function openBrowser(id) {
-  const el = document.getElementById('term');
-  el.className = 'browser';
-  el.innerHTML = '<img id="screen" tabindex="0" alt="live browser view" />';
-  screen = document.getElementById('screen');
-  screen.focus();
-
-  // Two scalings sit between a click here and the page: the frame comes back smaller than the
-  // viewport it was captured from, and it is then drawn at whatever size fits this panel.
-  // So the page sends a position as a fraction of the image and lets the server, which knows
-  // the viewport, turn it back into pixels — this side cannot pick the wrong basis.
-  const at = e => {
-    const r = screen.getBoundingClientRect();
-    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
-  };
-  screen.onclick = e => { screen.focus(); send({ type: 'click', ...at(e) }); };
-  screen.onwheel = e => { e.preventDefault(); send({ type: 'wheel', ...at(e), dy: e.deltaY }); };
-  screen.onkeydown = e => {
-    e.preventDefault();
-    // A bare printable character is inserted as text; everything else is a named key press,
-    // and the DOM's names are already the ones Playwright expects.
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) send({ type: 'text', text: e.key });
-    else send({ type: 'key', key: [e.ctrlKey && 'Control', e.altKey && 'Alt', e.metaKey && 'Meta',
-                                   e.shiftKey && e.key.length > 1 && 'Shift', e.key].filter(Boolean).join('+') });
-  };
-
-  ws = new WebSocket(`ws://${location.host}/?session=${encodeURIComponent(id)}`);
-  ws.onmessage = e => {
-    const msg = JSON.parse(e.data);
-    if (msg.type === 'frame') screen.src = 'data:image/jpeg;base64,' + msg.data;
-    if (msg.type === 'info') {
-      headEl.innerHTML = `<b>${msg.info.id}</b><span>browser</span>` +
-        `<span class="path">${msg.info.url || ''}</span>` +
-        `<span>you can click and type here — the agent sees it too</span>`;
-    }
-    if (msg.type === 'error') headEl.innerHTML = `<span class="empty">${msg.message}</span>`;
-  };
-  refresh();
 }
 
 function open(id) {
-  current = id;
   if (ws) { ws.onclose = null; ws.close(); }
-  if (term) { term.dispose(); term = null; }
-  screen = null;
-  if (id.startsWith('web-')) return openBrowser(id);
-  document.getElementById('term').className = '';
+  term?.dispose(); term = shot = null;
+  current = id; retry = 0;
+  history.replaceState(null, '', '?session=' + encodeURIComponent(id));
+  frame.replaceChildren(); frame.hidden = false; frame.className = '';
+  if (id.startsWith('web-')) mountBrowser(); else mountTerminal();
+  connect();
+  render();
+  reveal();
+}
 
-  term = new Terminal({ fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                        cursorBlink: true, scrollback: 5000,
-                        theme: { background: '#111318', foreground: '#d8dee9' } });
-  const el = document.getElementById('term');
-  el.innerHTML = '';
-  term.open(el);
-  term.onData(d => send({ type: 'input', data: d }));
+function mountTerminal() {
+  frame.classList.add('term');
+  term = new Terminal({ fontSize:13, fontFamily:'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
+                        lineHeight:1.15, cursorBlink:true, scrollback:5000, theme:THEME });
+  term.open(frame);
+  term.onData(data => send({ type:'input', data }));
   term.focus();
+}
 
-  ws = new WebSocket(`ws://${location.host}/?session=${encodeURIComponent(id)}`);
+// A browser session mirrors as JPEG frames; clicks and keys go back to the page the agent drives.
+function mountBrowser() {
+  shot = Object.assign(document.createElement('img'), { id:'shot', tabIndex:0, alt:'Live view of the page', onload:fit });
+  frame.append(shot);
+  // Frames arrive scaled, and are scaled again to fit here, so send a fraction of the image
+  // and let the server, which knows the viewport, turn it back into pixels.
+  const at = e => { const r = shot.getBoundingClientRect(); return { x:(e.clientX - r.left) / r.width, y:(e.clientY - r.top) / r.height }; };
+  shot.onclick = e => { shot.focus(); send({ type:'click', ...at(e) }); };
+  shot.onwheel = e => { e.preventDefault(); send({ type:'wheel', ...at(e), dy:e.deltaY }); };
+  shot.onkeydown = e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') return; // arrives as a paste
+    e.preventDefault();
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) send({ type:'text', text:e.key });
+    else send({ type:'key', key:[e.ctrlKey && 'Control', e.altKey && 'Alt', e.metaKey && 'Meta', e.shiftKey && e.key.length > 1 && 'Shift', e.key].filter(Boolean).join('+') });
+  };
+  shot.focus();
+}
+addEventListener('paste', e => { if (document.activeElement === shot && shot) send({ type:'text', text:e.clipboardData.getData('text') }); });
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/?session=${encodeURIComponent(current)}`);
   ws.onmessage = e => {
     const msg = JSON.parse(e.data);
-    if (msg.type === 'output') term.write(msg.data);
-    if (msg.type === 'info') {
-      headEl.innerHTML = `<b>${msg.info.id}</b><span>${msg.info.command}</span>` +
-        `<span class="path">${msg.info.cwd}</span><span>you can type here — the agent sees it too</span>`;
-      setTimeout(fit, 50);
+    if (msg.type === 'output') term?.write(msg.data);
+    else if (msg.type === 'frame') { if (shot) shot.src = 'data:image/jpeg;base64,' + msg.data; }
+    else if (msg.type === 'resize') { term?.resize(msg.cols, msg.rows); fit(); }
+    else if (msg.type === 'info') {
+      retry = 0;
+      if (term) { term.reset(); term.resize(msg.info.cols, msg.info.rows); }
+      requestAnimationFrame(fit);
     }
-    if (msg.type === 'error') term.write(`\r\n${msg.message}\r\n`);
+    else if (msg.type === 'error') ws.onclose = null; // no such session any more; the list says so
   };
-  ws.onclose = () => term && term.write('\r\n[viewer disconnected]\r\n');
-  refresh();
+  // A dropped socket with the server still there is worth another go; a few in a row is not.
+  ws.onclose = () => { if (retry++ < 5) setTimeout(connect, 600 * retry); };
 }
 
-async function refresh() {
-  const sessions = await (await fetch('/api/sessions')).json();
-  listEl.innerHTML = sessions.map(s => `
-    <div class="item ${s.id === current ? 'active' : ''}" data-id="${s.id}">
-      <div class="id"><span class="dot ${s.alive ? '' : 'dead'}"></span>${s.id}</div>
-      <div class="cmd">${s.command}</div>
-    </div>`).join('') || '<div class="item cmd">no sessions yet</div>';
-  for (const el of listEl.querySelectorAll('.item[data-id]')) {
-    el.onclick = () => open(el.dataset.id);
+/* ---- the chrome ---- */
+
+function render() {
+  const items = sessions.map(s => {
+    const l = look(s), el = document.createElement('button');
+    el.className = 'item';
+    el.dataset.id = s.id;
+    el.setAttribute('aria-current', s.id === current);
+    el.title = s.kind === 'browser' ? s.command : `${s.command}\n${s.cwd}`;
+    for (const [cls, value] of [['dot ' + stateOf(s)], ['name', l.name], ['state', stateText(s)], ['where', `${s.id}  ${l.where}`]]) {
+      const span = document.createElement('span');
+      span.className = cls; span.textContent = value ?? '';
+      el.append(span);
+    }
+    el.onclick = () => open(s.id);
+    return el;
+  });
+  const focused = document.activeElement?.dataset?.id;
+  list.replaceChildren(...items);
+  if (focused) items.find(i => i.dataset.id === focused)?.focus();
+
+  const s = sessions.find(x => x.id === current);
+  $('#empty').hidden = !!current || sessions.length > 0;
+  head.hidden = !s;
+  frame.classList.toggle('ended', !!current && !s?.alive);
+  if (s) {
+    const l = look(s);
+    $('.dot', head).className = 'dot ' + stateOf(s);
+    $('.name', head).textContent = l.name;
+    $('.where', head).textContent = l.where;
+    $('.rec', head).hidden = !s.recording;
+    $('.hint', head).textContent = s.alive ? (s.kind === 'browser' ? 'Click or type to take over' : 'Type to take over') : stateText(s);
+    $('.size', head).textContent = l.size;
   }
-  if (!current && sessions.length) open(sessions[0].id);
+  document.title = s ? `${look(s).name} · termmirror` : 'termmirror';
+  const gone = seen && current && !s && !offline;
+  note.hidden = !offline && !gone;
+  note.textContent = offline ? 'The agent has disconnected. This is the last screen it left.' : gone ? `${current} was closed. Pick another session, or start a new one.` : '';
 }
 
-addEventListener('resize', () => { if (term) fit(); });
-setInterval(refresh, 2000);
+const reveal = () => $('[aria-current=true]', list)?.scrollIntoView({ block:'nearest', inline:'nearest' });
+
+let seen = '';
+async function refresh() {
+  const was = offline;
+  let now;
+  try { now = await (await fetch('/api/sessions')).text(); offline = false; }
+  catch { now = seen; offline = true; }
+  if (now === seen && was === offline) return;
+  seen = now;
+  const first = !sessions.length;
+  if (now) sessions = JSON.parse(now);
+  if (!current && sessions.length) return open((sessions.findLast(s => s.alive) ?? sessions.at(-1)).id);
+  render();
+  if (first) reveal();
+}
+
+new ResizeObserver(fit).observe(stage);
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);
 const wanted = new URLSearchParams(location.search).get('session');
-if (wanted) open(wanted); else refresh();
+if (wanted) open(wanted);
+refresh();
 </script>
 </body>
 </html>

@@ -146,6 +146,12 @@ test("key names map to escape sequences", () => {
   assert.equal(keyToSequence("escape"), "\x1b");
   assert.equal(keyToSequence("alt+f"), "\x1bf");
   assert.equal(keyToSequence("a"), "a");
+  assert.equal(keyToSequence("shift+tab"), "\x1b[Z");
+  assert.equal(keyToSequence("ctrl+right"), "\x1b[1;5C");
+  assert.equal(keyToSequence("ctrl+shift+left"), "\x1b[1;6D");
+  assert.equal(keyToSequence("shift+pageup"), "\x1b[5;2~");
+  assert.equal(keyToSequence("up", true), "\x1bOA", "full-screen programs ask for the other form");
+  assert.equal(keyToSequence("pageup", true), "\x1b[5~");
   assert.throws(() => keyToSequence("wat"), /Unknown key/);
 });
 
@@ -226,4 +232,78 @@ test("wait patterns accept a leading inline flag like (?i), and say so when inva
   assert.ok(re.test("DONE"));
   assert.ok(compilePattern("(?s)a.b").test("a\nb"));
   assert.throws(() => compilePattern("(unclosed"), /Invalid pattern.*JavaScript/);
+});
+
+const FAST = { prompt: true };
+
+test("a shell back at its prompt is recognised at once, and one that is working is not", async () => {
+  const s = mgr.create({ command: "/bin/bash", args: ["--norc", "--noprofile"] });
+  assert.equal((await s.waitIdle(5000, 9000, FAST)).reason, "prompt");
+
+  // Each of these goes quiet for a second with work still to do, in a way that looks finished:
+  // a child process, a script whose process is also called bash, and a builtin with no child.
+  for (const [i, cmd] of ["sleep 1; echo done-0", "bash -c 'sleep 1; echo done-1'", "read -t 1 x; echo done-2"].entries()) {
+    const t = Date.now();
+    await s.type(cmd, true);
+    assert.equal((await s.waitIdle(5000, 9000, FAST)).reason, "prompt");
+    assert.ok(Date.now() - t >= 1000, `"${cmd}" was reported finished early`);
+    assert.match((await s.outputSinceInput())!, new RegExp(`\\ndone-${i}\\n`));
+  }
+
+  // What powerlevel10k's instant prompt looks like: raw, but the shell is not reading yet.
+  const t = Date.now();
+  await s.type("stty -icanon echo; sleep 1; stty icanon", true);
+  assert.equal((await s.waitIdle(5000, 9000, FAST)).reason, "prompt");
+  assert.ok(Date.now() - t >= 1000, "a prompt painted early was taken for a real one");
+
+  // Nothing to detect here: cat just waits, so only silence can end this wait.
+  await s.type("cat", true);
+  assert.equal((await s.waitIdle(600, 5000, FAST)).reason, "idle");
+  assert.equal(s.foreground, "cat");
+  await mgr.remove(s.id);
+});
+
+test("output since input reaches past the top of the screen, and starts over after a clear", async () => {
+  const s = mgr.create({ command: "/bin/bash", args: ["--norc", "--noprofile"], cols: 80, rows: 10 });
+  await s.waitIdle(2000, 5000, FAST);
+  await s.type("seq 1 50", true);
+  await s.waitIdle(2000, 5000, FAST);
+  const out = (await s.outputSinceInput())!;
+  assert.match(out, /seq 1 50\n1\n2\n/);
+  assert.match(out, /\n50\n/);
+
+  await s.type("seq 1 900", true);
+  await s.waitIdle(2000, 5000, FAST);
+  const capped = (await s.outputSinceInput())!;
+  assert.match(capped, /^\[… 90\d lines in all, showing the end — read_screen with scrollback: 90\d/);
+  assert.match(capped, /\n900\n/);
+  assert.ok(capped.length < 2000);
+
+  // A prompt that rewrites itself in one line once submitted, as powerlevel10k's does, must
+  // not cost the first lines of output.
+  s.write("PS1='top\\nmid\\n> '; trap 'printf \"\\\\033[3A\\\\033[J> %s\\\\n\" \"$BASH_COMMAND\"' DEBUG\r");
+  await s.waitIdle(500, 5000);
+  await s.type("seq 7 9", true);
+  await s.waitIdle(2000, 5000, FAST);
+  assert.match((await s.outputSinceInput())!, /^> seq 7 9\n7\n8\n9\n/);
+
+  await s.type("clear", true);
+  await s.waitIdle(2000, 5000, FAST);
+  assert.doesNotMatch((await s.outputSinceInput()) ?? (await s.screen()), /900/);
+  await mgr.remove(s.id);
+});
+
+test("keys arrive one at a time and pasted lines arrive as one block", async () => {
+  const reader =
+    "process.stdout.write('\\x1b[?2004hready');process.stdin.setRawMode(true);" +
+    "process.stdin.on('data',d=>process.stdout.write('\\r\\n<'+JSON.stringify(d.toString())+'>'))";
+  const s = mgr.create({ command: process.execPath, args: ["-e", reader] });
+  await s.waitPattern("ready", 5000);
+  await s.press(["escape", "down"]);
+  await s.waitIdle(300, 3000);
+  assert.match(await s.screen(), /<"\\u001b">\n<"\\u001b\[B">/, "escape then down is not alt+down");
+  await s.type("one\ntwo");
+  await s.waitIdle(300, 3000);
+  assert.match(await s.screen(), /<"\\u001b\[200~one\\rtwo\\u001b\[201~">/);
+  await mgr.remove(s.id);
 });

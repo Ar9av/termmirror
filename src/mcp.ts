@@ -1,13 +1,16 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { z } from "zod";
-import { keyToSequence } from "./keys.js";
 import { concatVideos, exportRecording, exportVideo } from "./recording.js";
-import type { Session, SessionManager } from "./session.js";
+import type { Session, SessionManager, WaitResult } from "./session.js";
 import type { BrowserSession } from "./browser.js";
 import { startWebUI, type WebUI } from "./web.js";
 
+/** Quiet that means "done" after something was submitted: agent CLIs pause this long mid-thought. */
 const DEFAULT_IDLE_MS = 2000;
+/** The same after a keystroke that only edits or navigates, which a program answers at once. */
+const EDIT_IDLE_MS = 400;
 const DEFAULT_TIMEOUT_MS = 30_000;
 /**
  * Longest a single wait may block. MCP clients give up on a tool call after about two minutes
@@ -16,47 +19,81 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  */
 const MAX_WAIT_MS = 110_000;
 
-function clampWait(timeout: number | undefined) {
-  const asked = timeout ?? DEFAULT_TIMEOUT_MS;
-  return { ms: Math.min(asked, MAX_WAIT_MS), clamped: asked > MAX_WAIT_MS };
-}
+const clampWait = (timeout: number | undefined) => Math.min(timeout ?? DEFAULT_TIMEOUT_MS, MAX_WAIT_MS);
 
 // Read rather than duplicated, so the version a client sees cannot drift from the package.
 const { version } = createRequire(import.meta.url)("../../package.json") as { version: string };
 
-function screenHeader(s: Session) {
-  const header = s.alive
-    ? s.alternateScreen
-      ? `[${s.id}: full-screen app active]`
-      : `[${s.id}]`
-    : `[${s.id}: exited with code ${s.exitCode}]`;
+/** What a wait concluded, in words that say what to do next. */
+function describe(s: Session, r: WaitResult, waitedMs: number): string {
+  // Under a shell, whatever is in front when the prompt is not back has yet to finish. A program
+  // started directly is always in front, so there it says nothing.
+  const running = SHELL.test(path.basename(s.command)) && !s.foreground.includes(" (") ? s.foreground : "";
+  switch (r.reason) {
+    case "prompt":
+      return "ready at the prompt";
+    case "idle":
+      if (!running) return "idle";
+      if (s.alternateScreen) return `idle in ${running}`;
+      return `quiet, but ${running} has not finished — it is working or waiting for input. To keep waiting, call wait`;
+    case "pattern":
+      return `matched ${JSON.stringify(r.match)}`;
+    case "timeout":
+      return `not finished after ${Math.round(waitedMs / 1000)}s${running && `, ${running} is running`} — call wait to keep waiting`;
+    case "no_output":
+      return "nothing came back — the program is busy and silent, or ignored that input";
+    case "exited":
+      return "";
+  }
+}
+
+function screenHeader(s: Session, state = "") {
+  const notes = [
+    s.alive ? state : `exited with code ${s.exitCode}`,
+    s.alive && s.alternateScreen && "full-screen app",
+    s.recording && "recording",
+  ].filter(Boolean);
+  let header = `[${s.id}${notes.length ? `: ${notes.join("; ")}` : ""}]`;
   // A frozen screen otherwise reads as a real one: everything still says alive, and
   // the agent keeps acting on a snapshot that stopped updating. Say it out loud.
-  return s.staleReason ? `${header}\n[${s.id}: STALE — ${s.staleReason}]` : header;
+  if (s.staleReason) header += `\n[${s.id}: STALE — ${s.staleReason}]`;
+  if (s.humanTyped) {
+    s.humanTyped = false;
+    header += `\n[${s.id}: a person typed in this session since you last looked]`;
+  }
+  return header;
+}
+
+/**
+ * A finished wait as the agent sees it. Back at a shell prompt, the answer is what the command
+ * printed, whole, however far it scrolled. Anywhere else the program may have redrawn any part
+ * of the screen, so the answer is the screen.
+ */
+async function report(s: Session, r: WaitResult, state: string, tail?: number) {
+  const output = r.reason === "prompt" && !tail ? await s.outputSinceInput() : null;
+  const body = output ?? (await s.screen(tail));
+  return text(`${screenHeader(s, state)}\n${body}`);
 }
 
 function text(value: unknown) {
-  return {
-    content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
-  };
+  return { content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }] };
 }
+
+const SHELL = /^(?:ba|z|fi|da|k)?sh$/;
+const READ_ONLY = { readOnlyHint: true };
 
 export function createServer(manager: SessionManager, opts: { port?: number; noWeb?: boolean } = {}) {
   const server = new McpServer(
     { name: "termmirror", version },
     {
       instructions:
-        "Real interactive terminal sessions. The loop is always: send_input (or send_keys) -> " +
-        "wait. wait returns the visible screen once the program has settled — a screenshot, not a " +
-        "log, so look at it after every wait; read_screen reads it again or reaches into scrollback. Use this for anything that blocks or prompts: another agent " +
-        "CLI (claude, codex), REPLs, debuggers, ssh, installers, vim. A human can watch any session " +
-        "live in the browser at the URL create_session returns, and type into it alongside you. " +
-        "start_recording captures everything a session prints from then on, in the background, and " +
-        "stop_recording writes it out as a GIF, mp4 or asciicast — use it to demo a workflow. " +
-        "A web browser is the same kind of session under the browser_* tools: browser_open -> " +
-        "browser_act (which returns the new page) -> browser_wait when something is still loading. " +
-        "Click and type by the [ref=eN] in the page snapshot, never by guessing coordinates. Browser " +
-        "sessions watch, take over and record exactly like terminals do.",
+        "Real interactive terminals and browsers that stay open between calls. Use them for anything that " +
+        "prompts, redraws or keeps running: REPLs, ssh, installers, vim, dev servers, another agent's CLI. " +
+        "Every call that acts also waits and returns the result, so one call is one step: create_session, then " +
+        "send_input or send_keys, reading what each returns. If it says not finished, call wait. " +
+        "Browsers work the same way: browser_open, then browser_act on the [ref=eN] in the page it returns. " +
+        "A person can watch and type into any session at its watch URL; give it to them when they need to " +
+        "enter a password or want to see. start_recording and stop_recording make a GIF or mp4 of a session.",
     },
   );
 
@@ -73,30 +110,35 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     return web;
   }
 
+  const watchLine = (id: string) => (web ? `watch: ${web.sessionUrl(id)}` : (webError ?? "watch: disabled"));
+
+  const timeoutArg = z.number().int().min(100).optional().describe(`Max ms to wait (default ${DEFAULT_TIMEOUT_MS}, cap ${MAX_WAIT_MS}).`);
+  const waitArg = z.boolean().optional().describe("false returns at once, without the result.");
+
   server.registerTool(
     "create_session",
     {
       title: "Create terminal session",
       description:
-        "Start a long-lived interactive terminal session and return its id. Defaults to your login " +
-        "shell; pass `command` to launch a program directly (e.g. \"claude\", \"python3\", \"ssh host\"). " +
-        "The session outlives the call — nothing blocks. Returns a URL where a human can watch it live.",
+        "Start a terminal that stays open and return its id, first screen and a URL where a person can watch. " +
+        "Runs your login shell, or `command` directly.",
       inputSchema: {
-        command: z.string().optional().describe("Program to run. Defaults to $SHELL."),
-        args: z.array(z.string()).optional().describe("Arguments for `command`."),
-        cwd: z.string().optional().describe("Working directory. Defaults to the server's cwd."),
-        cols: z.number().int().min(20).max(500).optional().describe("Terminal width (default 120)."),
-        rows: z.number().int().min(5).max(200).optional().describe("Terminal height (default 40)."),
+        command: z.string().optional().describe('Program to run, e.g. "claude" or "python3". Default $SHELL.'),
+        args: z.array(z.string()).optional(),
+        cwd: z.string().optional(),
+        cols: z.number().int().min(20).max(500).optional().describe("Default 120."),
+        rows: z.number().int().min(5).max(200).optional().describe("Default 40."),
+        wait: waitArg,
       },
     },
-    async ({ command, args, cwd, cols, rows }) => {
-      const session = manager.create({ command, args, cwd, cols, rows });
+    async ({ command, args, cwd, cols, rows, wait }) => {
+      const s = manager.create({ command, args, cwd, cols, rows });
       await ensureWeb();
-      return text({
-        ...session.info(),
-        watchUrl: web ? web.sessionUrl(session.id) : webError,
-        next: "Call wait to see the initial screen.",
-      });
+      if (wait === false) return text(`[${s.id}]\n${watchLine(s.id)}`);
+      const ms = 10_000;
+      const r = await s.waitIdle(DEFAULT_IDLE_MS, ms, { prompt: true, noOutputMs: 3000 });
+      const state = r.reason === "no_output" ? "started, nothing printed yet" : describe(s, r, ms);
+      return text(`${screenHeader(s, state)}\n${watchLine(s.id)}\n${await s.screen()}`);
     },
   );
 
@@ -105,39 +147,54 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Type into a session",
       description:
-        "Type text into the session, as a person would. It waits for the screen to stop redrawing " +
-        "before typing, because keys that land mid-redraw are silently lost. Set `enter` to submit. " +
-        "Follow with wait, which returns the screen — the input alone tells you nothing about what happened.",
+        "Type text, wait for the program to finish responding, and return the result: at a shell prompt, " +
+        "everything the command printed; in any other program, the screen. Set `enter` to submit. " +
+        "Several lines are pasted as one block where the program supports it.",
       inputSchema: {
-        session: z.string().describe("Session id from create_session."),
-        text: z.string().describe("Literal text to type."),
+        session: z.string(),
+        text: z.string(),
         enter: z.boolean().optional().describe("Press Enter after the text (default false)."),
+        timeout: timeoutArg,
+        wait: waitArg,
       },
     },
-    async ({ session, text: input, enter }) => {
+    async ({ session, text: input, enter, timeout, wait }) => {
       const s = manager.get(session);
       await s.type(input, !!enter);
-      return text({ ok: true, sent: input, enter: !!enter });
+      if (wait === false) return text(`[${s.id}: sent]`);
+      return respond(s, !!enter || /\n/.test(input), clampWait(timeout));
     },
   );
+
+  /** The wait after input. Only a submit can start real work; an edit is answered at once or not at all. */
+  async function respond(s: Session, submitted: boolean, ms: number) {
+    const r = await s.waitIdle(submitted ? DEFAULT_IDLE_MS : EDIT_IDLE_MS, ms, {
+      prompt: true,
+      noOutputMs: submitted ? ms : 1000,
+    });
+    return report(s, r, describe(s, r, ms));
+  }
 
   server.registerTool(
     "send_keys",
     {
-      title: "Send special keys",
+      title: "Press keys",
       description:
-        "Send control and navigation keys: ctrl+c, ctrl+d, escape, tab, enter, up, down, left, right, " +
-        "home, end, pageup, pagedown, backspace, delete, f1-f12, alt+X. Keys are sent in order. " +
-        "Use this to drive menus and TUIs; use send_input for ordinary text.",
+        "Press keys in order, then wait and return the screen, as send_input does. Names: enter, tab, escape, " +
+        "space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, shift+tab, " +
+        "ctrl+X, alt+X, ctrl/alt/shift with an arrow, or any single character.",
       inputSchema: {
-        session: z.string().describe("Session id."),
-        keys: z.array(z.string()).min(1).describe('Key names, e.g. ["escape", "down", "enter"].'),
+        session: z.string(),
+        keys: z.array(z.string()).min(1).describe('e.g. ["down", "down", "enter"]'),
+        timeout: timeoutArg,
+        wait: waitArg,
       },
     },
-    async ({ session, keys }) => {
+    async ({ session, keys, timeout, wait }) => {
       const s = manager.get(session);
-      for (const k of keys) s.write(keyToSequence(k));
-      return text({ ok: true, keys });
+      await s.press(keys);
+      if (wait === false) return text(`[${s.id}: sent]`);
+      return respond(s, keys.some((k) => /^(enter|return)$/i.test(k.trim())), clampWait(timeout));
     },
   );
 
@@ -145,27 +202,16 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "read_screen",
     {
       title: "Read the screen",
-      description:
-        "Return what is on the session's screen right now, as plain text. This is a screenshot: it " +
-        "shows the current screen, so output that scrolled away is gone — pass `scrollback` to reach " +
-        "back into history instead. Pass `attrs` when a TUI marks its selection with highlighting " +
-        "rather than a glyph — without it every row reads the same.",
+      description: "Return what is on the screen now, without waiting. For a browser session, the page.",
+      annotations: READ_ONLY,
       inputSchema: {
-        session: z.string().describe("Session id."),
-        tail: z.number().int().min(1).optional().describe("Only the last N rows of the visible screen."),
-        scrollback: z
-          .number()
-          .int()
-          .min(1)
-          .optional()
-          .describe("Last N lines of history including what scrolled off. Ignores `tail`."),
+        session: z.string(),
+        tail: z.number().int().min(1).optional().describe("Only the last N rows."),
+        scrollback: z.number().int().min(1).optional().describe("Last N lines including what scrolled off."),
         attrs: z
           .boolean()
           .optional()
-          .describe(
-            "Mark reverse-video (highlighted) text with [[inv]]…[[/inv]]. That is how most TUIs — " +
-              "fzf, gum, menus, htop — show which row is selected, and plain text loses it.",
-          ),
+          .describe("Mark highlighted text as [[inv]]…[[/inv]]. Use it when a menu shows its selected row only by highlight."),
       },
     },
     async ({ session, tail, scrollback, attrs }) => {
@@ -182,48 +228,29 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Wait for the session",
       description:
-        "Block until the session is ready for you again — always call this between sending input and " +
-        "reading the screen, or you will read the screen as it was before your input landed. Default " +
-        "mode `idle` returns once the program has responded and then gone quiet for `idle_ms`; that is " +
-        "the completion signal for agent CLIs, TUIs and spinners, which redraw while working and fall " +
-        "silent when it is your turn. A `no_output` result means nothing happened at all: the program " +
-        "is silently busy, or your input did not register. Use mode `pattern` when you know the exact " +
-        "text to expect; it matches the whole screen, including your own echoed input, so never wait " +
-        "for a marker you just typed. Raise `timeout` for slow work; a single wait returns after " +
-        `at most ${MAX_WAIT_MS / 1000}s, so for longer work just wait again. The screen comes back ` +
-        "with the result, so you rarely need a separate read_screen — pass `screen: false` to skip it.",
+        "Keep waiting, then return the result like send_input. Use it when a call came back not finished, or " +
+        "with `pattern` to wait for known text, such as a dev server's \"listening on\". A pattern is matched " +
+        "against the whole screen, your own typed text included, so match what the program prints.",
+      annotations: READ_ONLY,
       inputSchema: {
-        session: z.string().describe("Session id."),
-        mode: z.enum(["idle", "pattern"]).optional().describe("Default 'idle'."),
-        pattern: z.string().optional().describe("Regex to match, required for mode 'pattern'."),
-        ignore_case: z.boolean().optional().describe("Case-insensitive pattern match."),
-        idle_ms: z.number().int().min(100).optional().describe(`Quiet period for idle mode (default ${DEFAULT_IDLE_MS}).`),
-        timeout: z
-          .number()
-          .int()
-          .min(100)
-          .optional()
-          .describe(`Give up after this many ms (default ${DEFAULT_TIMEOUT_MS}, at most ${MAX_WAIT_MS}).`),
-        screen: z.boolean().optional().describe("Include the screen in the result (default true)."),
-        tail: z.number().int().min(1).optional().describe("With the screen, only its last N rows."),
+        session: z.string(),
+        pattern: z.string().optional().describe("JavaScript regex."),
+        ignore_case: z.boolean().optional(),
+        idle_ms: z.number().int().min(100).optional().describe(`Silence that counts as finished (default ${DEFAULT_IDLE_MS}). Raise it to sit out a silent command; a shell prompt still returns at once.`),
+        timeout: timeoutArg,
+        tail: z.number().int().min(1).optional().describe("Only the last N rows of the screen."),
       },
     },
-    async ({ session, mode, pattern, ignore_case, idle_ms, timeout, screen, tail }) => {
+    async ({ session, pattern, ignore_case, idle_ms, timeout, tail }) => {
       const s = manager.get(session);
-      const { ms, clamped } = clampWait(timeout);
-      let result;
-      if ((mode ?? "idle") === "pattern") {
-        if (!pattern) throw new Error("mode 'pattern' requires `pattern`.");
-        result = await s.waitPattern(pattern, ms, ignore_case);
-      } else {
-        result = await s.waitIdle(idle_ms ?? DEFAULT_IDLE_MS, ms);
+      const ms = clampWait(timeout);
+      if (pattern) {
+        const r = await s.waitPattern(pattern, ms, ignore_case);
+        const state = r.reason === "timeout" ? `no match for ${JSON.stringify(pattern)} after ${Math.round(ms / 1000)}s` : describe(s, r, ms);
+        return report(s, r, state, tail);
       }
-      if (clamped && result.reason === "timeout") {
-        result = { ...result, note: `${result.note ? result.note + " " : ""}Capped at ${MAX_WAIT_MS / 1000}s per call — call wait again to keep waiting.` };
-      }
-      const content = [{ type: "text" as const, text: JSON.stringify(result, null, 2) }];
-      if (screen !== false) content.push({ type: "text" as const, text: `${screenHeader(s)}\n${await s.screen(tail)}` });
-      return { content };
+      const r = await s.waitIdle(idle_ms ?? DEFAULT_IDLE_MS, ms, { prompt: true, fromNow: true });
+      return report(s, r, describe(s, r, ms), tail);
     },
   );
 
@@ -231,15 +258,23 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "list_sessions",
     {
       title: "List sessions",
-      description: "Every session this server owns, alive or exited, with the URL to watch each one.",
+      description: "Every open or exited session, with its watch URL.",
+      annotations: READ_ONLY,
       inputSchema: {},
     },
     async () => {
+      const all = manager.list().map((s) => s.info());
+      if (!all.length) return text("No sessions. Start one with create_session or browser_open.");
       await ensureWeb();
-      return text({
-        webUrl: web ? web.url : webError,
-        sessions: manager.list().map((s) => ({ ...s.info(), watchUrl: web ? web.sessionUrl(s.id) : null })),
-      });
+      return text(
+        all
+          .map((i) => {
+            const state = i.alive ? (i.busy ? "busy" : "idle") : i.kind === "terminal" ? `exited with code ${i.exitCode}` : "closed";
+            const where = i.kind === "terminal" ? ` in ${i.cwd}` : "";
+            return `[${i.id}: ${state}${i.recording ? "; recording" : ""}] ${i.command}${where}\n${watchLine(i.id)}`;
+          })
+          .join("\n"),
+      );
     },
   );
 
@@ -247,17 +282,16 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "resize",
     {
       title: "Resize a session",
-      description: "Change the terminal dimensions. TUIs redraw to fit; widen it when output wraps badly.",
+      description: "Change the terminal's size. Widen it when output wraps badly.",
       inputSchema: {
-        session: z.string().describe("Session id."),
+        session: z.string(),
         cols: z.number().int().min(20).max(500),
         rows: z.number().int().min(5).max(200),
       },
     },
     async ({ session, cols, rows }) => {
-      const s = manager.get(session);
-      s.resize(cols, rows);
-      return text({ ok: true, cols, rows });
+      manager.get(session).resize(cols, rows);
+      return text(`[${session}: ${cols}x${rows}]`);
     },
   );
 
@@ -266,16 +300,13 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Start recording a session",
       description:
-        "Begin capturing the session. Recording runs in the background — keep driving the session " +
-        "normally — until stop_recording writes it out as a GIF, mp4 or asciicast. Works on a " +
-        "browser session too, where it captures the page as video and draws the cursor and a " +
-        "highlight on everything you click. Start it before the part you want to show.",
+        "Capture a terminal or browser session in the background until stop_recording. Keep driving it as usual.",
       inputSchema: {
-        session: z.string().describe("Session id, terminal or browser."),
+        session: z.string(),
         path: z
           .string()
           .optional()
-          .describe("Where to write the raw recording: .cast for a terminal, .webm for a browser. Defaults to ~/.termmirror/recordings/."),
+          .describe("Raw recording: .cast for a terminal, .webm for a browser. Default ~/.termmirror/recordings/."),
       },
     },
     async ({ session, path: castPath }) => {
@@ -291,33 +322,23 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Stop recording and export",
       description:
-        "Finish the recording and render it. Default format `gif` is the one to share; `mp4` is " +
-        "smaller for long sessions; `cast` skips rendering and leaves the asciicast, which replays " +
-        "with `asciinema play`. gif and mp4 need the `agg` binary (`brew install agg`), mp4 also " +
-        "needs ffmpeg — without them you still get the .cast back, plus how to install them. " +
-        "Pauses longer than `idle_time_limit` seconds are shortened in the render, so a long agent " +
-        "turn does not become a minute of a still frame. A browser session records to .webm and " +
-        "renders with ffmpeg alone; `idle_time_limit` and `select` do not apply to it, because a " +
-        "video has no event stream to re-time.",
+        "Finish a recording and render it. gif and mp4 need `agg` (terminals) and ffmpeg (mp4, browsers); if one " +
+        "is missing you still get the raw file and how to install it.",
       inputSchema: {
-        session: z.string().describe("Session id, terminal or browser."),
-        format: z.enum(["gif", "mp4", "cast"]).optional().describe("Default 'gif'. 'cast' is terminal-only."),
-        output: z.string().optional().describe("Path for the rendered file. Defaults alongside the .cast."),
+        session: z.string(),
+        format: z.enum(["gif", "mp4", "cast"]).optional().describe("Default gif. cast is the raw recording."),
+        output: z.string().optional().describe("Rendered file. Default beside the raw one."),
         idle_time_limit: z
           .number()
           .positive()
           .nullable()
           .optional()
-          .describe("Cap pauses at this many seconds (default 2). Pass null to keep real timing."),
-        speed: z.number().positive().optional().describe("Playback speed multiplier, e.g. 1.5."),
+          .describe("Shorten pauses to this many seconds (default 2, null keeps them). Terminal only."),
+        speed: z.number().positive().optional().describe("Playback speed, e.g. 1.5."),
         select: z
           .string()
           .optional()
-          .describe(
-            'Render only part of the recording, in seconds: "40:" from 40s on, ":90" up to 90s, ' +
-              '"40:90" between. Use this to cut a stretch that is busy but not worth watching — a ' +
-              "spinner redrawing for a minute is never idle, so idle_time_limit will not touch it.",
-          ),
+          .describe('Seconds to keep: "40:", ":90" or "40:90". Cuts busy stretches idle_time_limit cannot. Terminal only.'),
       },
     },
     async ({ session, format, output, idle_time_limit, speed, select }) => {
@@ -370,30 +391,19 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Open a browser session",
       description:
-        "Launch a real Chrome window the agent drives and a human can watch — the browser " +
-        "equivalent of create_session. Returns the session id, a URL where a human can watch and " +
-        "click alongside you, and the page snapshot if you passed a url. Headed by default, so " +
-        "the window is visible on the machine; pass headless for a server. Pass `profile` to reuse " +
-        "a named on-disk Chrome profile, which keeps logins between sessions.",
+        "Open a Chrome window and return its id, the page and a URL where a person can watch and click along.",
       inputSchema: {
-        url: z.string().optional().describe("Page to open first. Bare hosts get https://."),
-        headless: z.boolean().optional().describe("Run with no visible window (default false)."),
-        width: z.number().int().min(320).max(3840).optional().describe("Viewport width (default 1280)."),
-        height: z.number().int().min(240).max(2160).optional().describe("Viewport height (default 800)."),
-        profile: z
-          .string()
-          .optional()
-          .describe("Named persistent profile, kept under ~/.termmirror/profiles. Only one session per profile at a time."),
+        url: z.string().optional(),
+        headless: z.boolean().optional().describe("No visible window (default false)."),
+        width: z.number().int().min(320).max(3840).optional().describe("Default 1280."),
+        height: z.number().int().min(240).max(2160).optional().describe("Default 800."),
+        profile: z.string().optional().describe("Named profile that keeps logins between sessions. One session at a time."),
       },
     },
     async ({ url, headless, width, height, profile }) => {
-      const session = await manager.createBrowser({ url, headless, width, height, profile });
+      const b = await manager.createBrowser({ url, headless, width, height, profile });
       await ensureWeb();
-      return text({
-        ...session.info(),
-        watchUrl: web ? web.sessionUrl(session.id) : webError,
-        ...(url ? { snapshot: await session.snapshot() } : { next: "Call browser_navigate to load a page." }),
-      });
+      return text(`${watchLine(b.id)}\n${url ? await b.snapshot() : `[${b.id}] blank page — browser_navigate loads one`}`);
     },
   );
 
@@ -401,11 +411,8 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "browser_navigate",
     {
       title: "Go to a URL",
-      description: "Load a page in a browser session and return its snapshot once the DOM is ready.",
-      inputSchema: {
-        session: z.string().describe("Browser session id from browser_open."),
-        url: z.string().describe("Where to go. Bare hosts get https://."),
-      },
+      description: "Load a URL and return the page.",
+      inputSchema: { session: z.string(), url: z.string() },
     },
     async ({ session, url }) => {
       const b = manager.getBrowser(session);
@@ -419,17 +426,14 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Read the page",
       description:
-        "Return the page as an accessibility tree: every element with its role, its text, and a " +
-        "`[ref=eN]` handle. Those refs are what browser_act targets — they are stable and exact, " +
-        "where guessed coordinates are not. Set `screenshot` when the layout itself is the question; " +
-        "the tree alone answers what is on the page and what can be clicked. Big pages are cut at " +
-        "about 4k tokens with a note saying so — pass `depth` to see the whole page in less detail, " +
-        "or `full` to get all of it.",
+        "Return the page as an accessibility tree, where [ref=eN] is what browser_act targets. Cut at about 4k " +
+        "tokens unless `full`.",
+      annotations: READ_ONLY,
       inputSchema: {
-        session: z.string().describe("Browser session id."),
-        depth: z.number().int().min(1).optional().describe("Limit how deep the tree goes, for a large page."),
-        full: z.boolean().optional().describe("Return the whole tree however large (default: cut at ~4k tokens)."),
-        screenshot: z.boolean().optional().describe("Also return a JPEG of the viewport (default false)."),
+        session: z.string(),
+        depth: z.number().int().min(1).optional().describe("Limit tree depth, to see all of a big page in less detail."),
+        full: z.boolean().optional(),
+        screenshot: z.boolean().optional().describe("Add a JPEG, for questions about layout."),
       },
     },
     async ({ session, depth, full, screenshot }) => {
@@ -445,50 +449,52 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     },
   );
 
+  // Built afresh each time: a schema object used twice is emitted as a $ref, which some clients reject.
+  const actionArgs = () => ({
+    kind: z.enum(["click", "type", "press", "hover", "select", "scroll", "upload"]),
+    target: z.string().optional().describe('Ref like "e12" from the latest page, or a CSS selector.'),
+    text: z.string().optional().describe("Text to type, or option to select."),
+    key: z.string().optional().describe('For press: "Enter", "Escape", "Control+a".'),
+    amount: z.number().optional().describe("Pixels to scroll; negative is up."),
+    enter: z.boolean().optional().describe("Press Enter after typing."),
+    files: z.array(z.string()).min(1).optional().describe("Local paths to upload."),
+  });
+
   server.registerTool(
     "browser_act",
     {
       title: "Act on the page",
       description:
-        "Do one thing to the page and get the resulting snapshot back, so this is usually the only " +
-        "call you need per step. `target` is a `[ref=eN]` from the last snapshot, or a CSS selector. " +
-        "Kinds: click; type (fills a field, set `enter` to submit); press (a key, with no target it " +
-        "goes to the page); hover; select (choose `text` in a dropdown); scroll (a target scrolls it " +
-        "into view, no target scrolls the page by `amount` pixels); upload (attach `files` to a file " +
-        "input). Refs go stale when the page changes — always act on the refs from the snapshot " +
-        "you just read. If this action pops up an alert, confirm or prompt, set `dialog` to say how " +
-        "to answer it: a dialog freezes the page until it is answered, so the decision cannot wait " +
-        "until afterwards, and an unanswered one is dismissed. A click that opens a new tab switches " +
-        "to that tab, and the snapshot you get back is the new one.",
+        "Do something to the page and return the page it produced. Fill a whole form in one call by listing the " +
+        "remaining actions in `then`. Refs go stale when the page changes, so use the ones you were just given.",
       inputSchema: {
-        session: z.string().describe("Browser session id."),
-        kind: z.enum(["click", "type", "press", "hover", "select", "scroll", "upload"]).describe("What to do."),
-        target: z.string().optional().describe('A ref like "e12", or a CSS selector.'),
-        text: z.string().optional().describe("Text to type, or the option to select."),
-        key: z.string().optional().describe('Key for `press`, e.g. "Enter", "Escape", "ArrowDown", "Control+a".'),
-        amount: z.number().optional().describe("Pixels to scroll. Negative scrolls up."),
-        enter: z.boolean().optional().describe("Press Enter after typing (default false)."),
-        files: z.array(z.string()).min(1).optional().describe("Local file paths for `upload`."),
+        session: z.string(),
+        ...actionArgs(),
+        then: z
+          .array(z.object({ ...actionArgs(), target: z.string().optional(), text: z.string().optional() }))
+          .optional()
+          .describe("More actions, run in order. Stops at the first that fails."),
         dialog: z
           .enum(["accept", "dismiss"])
           .optional()
-          .describe("How to answer an alert, confirm or prompt this action raises (default dismiss)."),
-        dialog_text: z.string().optional().describe("Answer to type into a prompt() that is being accepted."),
-        settle_ms: z.number().int().min(0).optional().describe("Pause before snapshotting, for animations (default 250)."),
+          .describe("How to answer an alert, confirm or prompt this raises. Must be set beforehand (default dismiss)."),
+        dialog_text: z.string().optional().describe("Answer for a prompt()."),
+        settle_ms: z.number().int().min(0).optional().describe("Pause before reading the page (default 250)."),
       },
     },
-    async ({ session, kind, target, text: value, key, amount, enter, files, dialog, dialog_text, settle_ms }) => {
+    async ({ session, then = [], dialog, dialog_text, settle_ms, ...first }) => {
       const b = manager.getBrowser(session);
-      try {
-        await b.act({ kind, target, text: value, key, amount, enter, files, dialog, dialogText: dialog_text });
-      } catch (err) {
-        // Almost every failed action is answered by looking at the page as it is now, so hand
-        // that back with the error instead of making the agent spend a call asking for it.
-        const page = await b.snapshot().catch(() => "");
-        return {
-          isError: true,
-          content: [{ type: "text" as const, text: `${err instanceof Error ? err.message : String(err)}\n\n${page}` }],
-        };
+      const actions = [first, ...then];
+      for (const [i, a] of actions.entries()) {
+        try {
+          await b.act({ ...a, dialog, dialogText: dialog_text });
+        } catch (err) {
+          // Almost every failed action is answered by looking at the page as it is now, so hand
+          // that back with the error instead of making the agent spend a call asking for it.
+          const page = await b.snapshot().catch(() => "");
+          const step = actions.length > 1 ? `action ${i + 1} of ${actions.length} (${a.kind}) failed, the ${i} before it ran: ` : "";
+          return { isError: true, ...text(`${step}${err instanceof Error ? err.message : String(err)}\n\n${page}`) };
+        }
       }
       // A click that starts a navigation or a transition leaves the tree mid-change; a short
       // pause makes the snapshot describe the page the action produced.
@@ -501,16 +507,12 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "browser_tabs",
     {
       title: "List or switch tabs",
-      description:
-        "Work with the session's tabs. A click that opens a new tab already switches to it, so " +
-        "reach for this when you need to go back to the one you came from, open a second tab " +
-        "yourself, or close one you are done with. `list` is also how you find out what a popup " +
-        "was. `select` and `new` return the snapshot of the tab you land on.",
+      description: "List, select, open or close tabs. A click that opens a tab already switches to it.",
       inputSchema: {
-        session: z.string().describe("Browser session id."),
-        action: z.enum(["list", "select", "new", "close"]).optional().describe("Default 'list'."),
-        index: z.number().int().min(0).optional().describe("Which tab, for select and close. From `list`."),
-        url: z.string().optional().describe("Page to open in the new tab, for `new`."),
+        session: z.string(),
+        action: z.enum(["list", "select", "new", "close"]).optional().describe("Default list."),
+        index: z.number().int().min(0).optional().describe("Tab to select or close."),
+        url: z.string().optional().describe("For new."),
       },
     },
     async ({ session, action, index, url }) => {
@@ -525,7 +527,7 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
       if (index === undefined) throw new Error(`action '${which}' requires \`index\` — call action 'list' to see them.`);
       if (which === "close") {
         await b.closeTab(index);
-        return text({ ok: true, closed: index, tabs: await b.tabList() });
+        return text({ closed: index, tabs: await b.tabList() });
       }
       await b.selectTab(index);
       return text(await b.snapshot());
@@ -537,27 +539,23 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     {
       title: "Wait for the page",
       description:
-        "Block until the page is ready. Mode `idle` (the default) waits for network activity to " +
-        "stop — right after a navigation or a form submit. Mode `pattern` waits for text to appear " +
-        "anywhere in the page's visible text, which is the one to use when you know what should " +
-        "show up. browser_act already pauses briefly, so reach for this only when something is " +
-        "genuinely slow.",
+        "Wait for network activity to stop, or for `pattern` to appear in the page's text, and return the page. " +
+        "Only needed when something is slow.",
+      annotations: READ_ONLY,
       inputSchema: {
-        session: z.string().describe("Browser session id."),
-        mode: z.enum(["idle", "pattern"]).optional().describe("Default 'idle'."),
-        pattern: z.string().optional().describe("Regex to find in the page text, required for mode 'pattern'."),
-        ignore_case: z.boolean().optional().describe("Case-insensitive pattern match."),
-        timeout: z.number().int().min(100).optional().describe(`Give up after this many ms (default ${DEFAULT_TIMEOUT_MS}).`),
+        session: z.string(),
+        pattern: z.string().optional().describe("JavaScript regex."),
+        ignore_case: z.boolean().optional(),
+        timeout: timeoutArg,
       },
     },
-    async ({ session, mode, pattern, ignore_case, timeout }) => {
+    async ({ session, pattern, ignore_case, timeout }) => {
       const b = manager.getBrowser(session);
-      const timeoutMs = clampWait(timeout).ms;
-      if ((mode ?? "idle") === "pattern") {
-        if (!pattern) throw new Error("mode 'pattern' requires `pattern`.");
-        return text(await b.waitPattern(pattern, timeoutMs, ignore_case));
-      }
-      return text(await b.waitIdle(timeoutMs));
+      const ms = clampWait(timeout);
+      const r = pattern ? await b.waitPattern(pattern, ms, ignore_case) : await b.waitIdle(ms);
+      const state =
+        r.reason === "pattern" ? "matched" : r.reason === "idle" ? "loaded" : (r.note ?? `no match after ${Math.round(ms / 1000)}s`);
+      return text(`[${session}: ${state}]\n${await b.snapshot()}`);
     },
   );
 
@@ -565,12 +563,12 @@ export function createServer(manager: SessionManager, opts: { port?: number; noW
     "kill_session",
     {
       title: "Kill a session",
-      description: "Terminate the process and forget the session. Do this when you are done with it.",
-      inputSchema: { session: z.string().describe("Session id.") },
+      description: "End a session and its program. Do this when you are done with it.",
+      inputSchema: { session: z.string() },
     },
     async ({ session }) => {
       await manager.remove(session);
-      return text({ ok: true, killed: session });
+      return text(`[${session}: closed]`);
     },
   );
 

@@ -54,7 +54,9 @@ test("drives a session end to end over the MCP protocol", async () => {
     }),
   );
 
-  const tools = (await client.listTools()).tools.map((t) => t.name).sort();
+  const listed = (await client.listTools()).tools;
+  assert.doesNotMatch(JSON.stringify(listed), /\$ref/, "some clients reject a schema with references");
+  const tools = listed.map((t) => t.name).sort();
   assert.deepEqual(tools, [
     "browser_act",
     "browser_navigate",
@@ -74,34 +76,44 @@ test("drives a session end to end over the MCP protocol", async () => {
     "wait",
   ]);
 
-  const created = JSON.parse(
-    textOf(await client.callTool({ name: "create_session", arguments: { command: "/bin/bash", args: ["--norc", "--noprofile"] } })),
-  );
-  const session = created.id;
-  assert.match(created.watchUrl, /^http:\/\/127\.0\.0\.1:\d+\/\?session=/, "should hand back a watch URL");
+  const call = async (name: string, args: Record<string, unknown>) => textOf(await client.callTool({ name, arguments: args }));
 
-  await client.callTool({ name: "wait", arguments: { session, idle_ms: 300, timeout: 5000 } });
-  await client.callTool({ name: "send_input", arguments: { session, text: "echo mcp-works", enter: true } });
-  await client.callTool({ name: "wait", arguments: { session, idle_ms: 300, timeout: 5000 } });
+  const created = await call("create_session", { command: "/bin/bash", args: ["--norc", "--noprofile"] });
+  assert.match(created, /^\[term-1: ready at the prompt\]\nwatch: http:\/\/127\.0\.0\.1:\d+\/\?session=term-1\n/);
+  const session = "term-1";
 
-  const screen = textOf(await client.callTool({ name: "read_screen", arguments: { session } }));
-  assert.match(screen, /mcp-works/);
+  // One call is one step: type, wait, and get back what the command printed and nothing else.
+  const started = Date.now();
+  const first = await call("send_input", { session, text: "echo mcp-works", enter: true });
+  assert.ok(Date.now() - started < 1500, `a finished command should not sit out the idle timer (${Date.now() - started}ms)`);
+  assert.match(first, /^\[term-1: ready at the prompt\]\n.*echo mcp-works\nmcp-works\n/);
+  const second = await call("send_input", { session, text: "echo again", enter: true });
+  assert.doesNotMatch(second, /mcp-works/, "only this command's output comes back");
+  assert.match(await call("read_screen", { session }), /mcp-works[^]*again/, "the screen still has both");
 
   // ctrl+c must reach the program: interrupt a sleep and get the prompt back.
-  await client.callTool({ name: "send_input", arguments: { session, text: "sleep 30", enter: true } });
-  await client.callTool({ name: "send_keys", arguments: { session, keys: ["ctrl+c"] } });
-  const after: any = await client.callTool({ name: "wait", arguments: { session, idle_ms: 300, timeout: 5000 } });
-  assert.equal(JSON.parse(after.content[0].text).ok, true, "session should go quiet after the interrupt");
-  // The screen rides along with the wait, so the agent does not need a second call to see it.
-  assert.match(after.content[1].text, /^\[term-1\]/);
-  assert.match(after.content[1].text, /sleep 30/);
+  assert.equal(await call("send_input", { session, text: "sleep 30", enter: true, wait: false }), "[term-1: sent]");
+  assert.match(await call("wait", { session, timeout: 700 }), /^\[term-1: not finished after 1s, sleep is running/);
+  assert.match(await call("wait", { session, idle_ms: 300 }), /^\[term-1: quiet, but sleep has not finished/, "silence is not the end of a command");
+  assert.match(await call("send_keys", { session, keys: ["ctrl+c"] }), /^\[term-1: ready at the prompt\]/);
+
+  // Waiting out a silent command returns when it ends, not when the silence gets long.
+  await call("send_input", { session, text: "sleep 2; echo slept", enter: true, wait: false });
+  assert.match(await call("wait", { session, idle_ms: 9000 }), /^\[term-1: ready at the prompt\]\n.*\nslept\n/);
+  // And a wait that comes long after the command finished still says so, with its output.
+  await call("send_input", { session, text: "echo late", enter: true, wait: false });
+  await new Promise((r) => setTimeout(r, 2300));
+  assert.match(await call("wait", { session }), /^\[term-1: ready at the prompt\]\n.*echo late\nlate\n/);
+
+  assert.match(await call("wait", { session, pattern: "nope", timeout: 200 }), /^\[term-1: no match for "nope"/);
+  // wait is still there for a known marker, and a bad key names the good ones.
+  assert.match(await call("wait", { session, pattern: "l.te", timeout: 2000 }), /^\[term-1: matched "late"\]/);
+  assert.match(await call("send_keys", { session, keys: ["wat"] }), /Unknown key "wat"/);
 
   // Recording round trip: cast format needs no external renderer, so it works everywhere.
   const castPath = path.join(os.tmpdir(), `termmirror-mcp-${process.pid}.cast`);
-  const started = JSON.parse(textOf(await client.callTool({ name: "start_recording", arguments: { session, path: castPath } })));
-  assert.equal(started.castPath, castPath);
-  await client.callTool({ name: "send_input", arguments: { session, text: "echo on-tape", enter: true } });
-  await client.callTool({ name: "wait", arguments: { session, idle_ms: 300, timeout: 5000 } });
+  assert.equal(JSON.parse(await call("start_recording", { session, path: castPath })).castPath, castPath);
+  await call("send_input", { session, text: "echo on-tape", enter: true });
   const stopped = JSON.parse(
     textOf(await client.callTool({ name: "stop_recording", arguments: { session, format: "cast" } })),
   );
@@ -109,12 +121,9 @@ test("drives a session end to end over the MCP protocol", async () => {
   assert.match(readFileSync(castPath, "utf8"), /on-tape/);
   rmSync(castPath, { force: true });
 
-  const listed = JSON.parse(textOf(await client.callTool({ name: "list_sessions", arguments: {} })));
-  assert.equal(listed.sessions.length, 1);
-
-  await client.callTool({ name: "kill_session", arguments: { session } });
-  const empty = JSON.parse(textOf(await client.callTool({ name: "list_sessions", arguments: {} })));
-  assert.equal(empty.sessions.length, 0);
+  assert.match(await call("list_sessions", {}), /^\[term-1: \w+\] \/bin\/bash --norc --noprofile in .*\nwatch: http/);
+  await call("kill_session", { session });
+  assert.match(await call("list_sessions", {}), /^No sessions/);
 
   await client.close();
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The flagship case, written out longhand: one agent driving another agent's CLI.
-// Over MCP this is the same four tools — create_session, send_keys/send_input, wait, read_screen.
+// Over MCP this is create_session, then one send_input per turn: each call waits and returns the screen.
 //
 //   node examples/drive-claude.mjs "what is 2+2"
 
@@ -26,9 +26,11 @@ const settle = async (label, idleMs = 4000, timeout = 120_000) => {
 
 await settle("startup");
 
-// A fresh directory means claude opens on its trust prompt; Enter accepts the default.
-if (/trust this folder/i.test(await session.screen())) {
-  await session.type("", true);
+// A fresh directory means claude opens on its trust prompt. Which answer is selected has changed
+// between versions, so read the screen rather than assume.
+const opening = await session.screen();
+if (/trust this folder/i.test(opening)) {
+  await session.press(/❯.*No/.test(opening) ? ["down", "enter"] : ["enter"]);
   await settle("after trusting the folder");
 }
 

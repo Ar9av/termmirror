@@ -7,14 +7,26 @@ import type { Session, SessionManager } from "./session.js";
 import type { BrowserSession } from "./browser.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, "../..");
+const root = path.resolve(here, "../../public");
 
-// Served straight out of node_modules so the page has no CDN dependency.
-const ASSETS: Record<string, { file: string; type: string }> = {
-  "/index.html": { file: "public/index.html", type: "text/html; charset=utf-8" },
-  "/xterm.css": { file: "node_modules/@xterm/xterm/css/xterm.css", type: "text/css" },
-  "/xterm.js": { file: "node_modules/@xterm/xterm/lib/xterm.js", type: "text/javascript" },
+// The build copies xterm in beside the page, so there is no CDN and no guessing where npm put it.
+const ASSETS: Record<string, string> = {
+  "/index.html": "text/html; charset=utf-8",
+  "/xterm.css": "text/css",
+  "/xterm.js": "text/javascript",
 };
+
+/**
+ * Whether a request comes from our own page. This port leads to a live shell, and any site open
+ * in the user's browser can reach localhost: a WebSocket is not subject to the same-origin
+ * policy, and a DNS name can be rebound to 127.0.0.1. So the browser has to say it is talking to
+ * a local host, from a page this server served. Tools that are not browsers send no Origin.
+ */
+function isOurs(req: http.IncomingMessage): boolean {
+  const host = req.headers.host ?? "";
+  if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)) return false;
+  return req.headers.origin === undefined || req.headers.origin === `http://${host}`;
+}
 
 /**
  * The browser's terminal answers device queries too, and the headless one has already
@@ -22,9 +34,12 @@ const ASSETS: Record<string, { file: string; type: string }> = {
  * watching. These shapes are replies, never anything a person can type, so dropping
  * them leaves the headless emulator as the single voice of the terminal. Bracketed
  * paste (ESC[200~) ends in `~` and is deliberately not matched.
+ *
+ * Focus reports go too: a person clicking on another window is no reason for the program the
+ * agent is driving to think it lost focus.
  */
 function isTerminalReply(data: unknown): boolean {
-  return typeof data === "string" && /^\x1b(?:\[[?>]?[0-9;]*[cnRu]|\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\))$/.test(data);
+  return typeof data === "string" && /^\x1b(?:\[[?>=]?[0-9;]*(?:\$?y|[cnRtu])|\[[IO]|\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\)|P[^\x1b]*\x1b\\)$/.test(data);
 }
 
 export interface WebUI {
@@ -43,6 +58,10 @@ export async function startWebUI(manager: SessionManager, port?: number, host = 
   const wanted = port ?? DEFAULT_PORT;
   const strict = port !== undefined;
   const server = http.createServer((req, res) => {
+    if (!isOurs(req)) {
+      res.writeHead(403).end("forbidden");
+      return;
+    }
     const url = new URL(req.url ?? "/", "http://localhost");
     const key = url.pathname === "/" ? "/index.html" : url.pathname;
 
@@ -52,18 +71,18 @@ export async function startWebUI(manager: SessionManager, port?: number, host = 
       return;
     }
 
-    const asset = ASSETS[key];
-    if (!asset) {
+    const type = ASSETS[key];
+    if (!type) {
       res.writeHead(404).end("not found");
       return;
     }
-    fs.readFile(path.join(root, asset.file), (err, body) => {
+    fs.readFile(path.join(root, key), (err, body) => {
       if (err) res.writeHead(500).end(String(err));
-      else res.writeHead(200, { "content-type": asset.type }).end(body);
+      else res.writeHead(200, { "content-type": type }).end(body);
     });
   });
 
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({ server, verifyClient: ({ req }: { req: http.IncomingMessage }) => isOurs(req) });
   // ws mirrors the http server's errors onto itself, and an unhandled 'error' event is
   // fatal to the whole process — a busy port would take the MCP server down with it
   // before the listen below ever got to handle the failure itself.
@@ -90,7 +109,7 @@ export async function startWebUI(manager: SessionManager, port?: number, host = 
       });
       ws.on("message", (raw) => {
         try {
-          void browser.input(JSON.parse(raw.toString()));
+          browser.input(JSON.parse(raw.toString())).catch(() => {});
         } catch {
           /* ignore malformed frames */
         }
@@ -107,17 +126,24 @@ export async function startWebUI(manager: SessionManager, port?: number, host = 
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "output", data: chunk }));
     });
 
+    // The page mirrors the terminal at the size the agent chose, so it has to hear about changes.
+    const offResize = term.onResize((size) => {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "resize", ...size }));
+    });
+
     // Whatever the human types goes to the pty exactly as the agent's input would.
     ws.on("message", (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
-        if (msg.type === "input" && term.alive && !isTerminalReply(msg.data)) term.write(msg.data);
-        if (msg.type === "resize") term.resize(msg.cols, msg.rows);
+        if (msg.type === "input" && term.alive && !isTerminalReply(msg.data)) term.writeAsHuman(msg.data);
       } catch {
         /* ignore malformed frames */
       }
     });
-    ws.on("close", off);
+    ws.on("close", () => {
+      off();
+      offResize();
+    });
   });
 
   const bind = (p: number) =>

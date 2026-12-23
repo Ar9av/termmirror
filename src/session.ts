@@ -1,12 +1,33 @@
-import headless, { type IBufferLine } from "@xterm/headless";
-import pty from "node-pty";
+import { createRequire } from "node:module";
+import headless, { type IBufferLine, type IMarker } from "@xterm/headless";
+import type { IPty } from "node-pty";
+import { PromptProbe } from "./prompt.js";
+import { keyToSequence } from "./keys.js";
 import { ensurePtyExecutable } from "./pty-permissions.js";
 import { Recorder, defaultCastPath, type RecordingResult } from "./recording.js";
 import type { BrowserOptions, BrowserSession } from "./browser.js";
 
-// Both packages are CommonJS; interop gives us the namespace on the default export.
+// CommonJS; interop gives us the namespace on the default export.
 const { Terminal } = headless;
-import os from "node:os";
+
+const nodeRequire = createRequire(import.meta.url);
+
+/**
+ * node-pty loads its native binding as it is evaluated, and on Linux that binding is missing
+ * whenever npm skipped install scripts. Loading it on first use turns that into an error the
+ * agent can read and act on, rather than a server that never starts.
+ */
+function loadPty(): typeof import("node-pty") {
+  try {
+    return nodeRequire("node-pty");
+  } catch (err) {
+    throw new Error(
+      "node-pty's native binding is missing, so no terminal can be started. On Linux it is compiled during " +
+        "install, which npm skips with ignore-scripts=true. Build it once with `npm rebuild node-pty " +
+        `--foreground-scripts\` (needs make, g++ and python3). Original error: ${(err as Error).message}`,
+    );
+  }
+}
 
 export interface SessionOptions {
   command?: string;
@@ -19,12 +40,28 @@ export interface SessionOptions {
 
 export interface WaitResult {
   ok: boolean;
-  reason: "idle" | "pattern" | "exited" | "timeout" | "no_output";
+  /** `prompt` is certain — the shell is reading its next line. `idle` is inferred from silence. */
+  reason: "prompt" | "idle" | "pattern" | "exited" | "timeout" | "no_output";
   match?: string;
   note?: string;
 }
 
+export interface IdleOptions {
+  /** Return as soon as a shell is back at its prompt, without sitting out the quiet period. */
+  prompt?: boolean;
+  /** Give up sooner than the timeout when nothing at all comes back. */
+  noOutputMs?: number;
+  /** Count silence from this call, not from the last output: the caller already saw it go quiet. */
+  fromNow?: boolean;
+}
+
 const REPLAY_LIMIT = 256 * 1024;
+const SCROLLBACK = 5000;
+/** Quiet needed before asking whether the shell is at its prompt. */
+const PROMPT_QUIET_MS = 100;
+/** Most output one step hands back; the rest stays in scrollback. */
+const OUTPUT_LINES = 200;
+const OUTPUT_CHARS = 12_000;
 
 /**
  * A wait pattern as a JS RegExp. Agents write PCRE/Python habits like a leading `(?i)`, which
@@ -82,7 +119,13 @@ export class Session {
   readonly cwd: string;
   readonly startedAt = new Date();
 
-  private proc: pty.IPty;
+  private proc: IPty;
+  private probe: PromptProbe;
+  /** Where the cursor was when the agent last sent input: its output starts here. */
+  private inputMark: IMarker | undefined;
+  private inputLine = 0;
+  /** The start of what it typed there, to find the line again if the prompt redraws itself. */
+  private inputEcho = "";
   private term: InstanceType<typeof Terminal>;
   private listeners = new Set<(chunk: string) => void>();
   private replay: string[] = [];
@@ -102,6 +145,12 @@ export class Session {
   lastDataAt = Date.now();
   /** Bumped on every chunk from the process, so a waiter can tell new output from old. */
   outputCount = 0;
+  /** What the program calls its window — for a shell or an agent CLI, usually what it is doing. */
+  title = "";
+  /** The program in front as of the last wait, e.g. `sleep` under a shell. */
+  foreground = "";
+  /** Someone typed in the web view and the agent has not been told yet. */
+  humanTyped = false;
   /** Value of outputCount when input was last sent — the anchor for "has it responded yet?". */
   private outputsAtLastInput = 0;
 
@@ -115,8 +164,9 @@ export class Session {
     const cols = opts.cols ?? 120;
     const rows = opts.rows ?? 40;
 
-    this.term = new Terminal({ cols, rows, scrollback: 5000, allowProposedApi: true });
+    this.term = new Terminal({ cols, rows, scrollback: SCROLLBACK, allowProposedApi: true });
     ensurePtyExecutable();
+    const pty = loadPty();
     try {
       this.proc = pty.spawn(this.command, this.args, {
         name: "xterm-256color",
@@ -139,6 +189,10 @@ export class Session {
       }
       throw err;
     }
+
+    // ptsName is missing from node-pty's typings; without it there is just no fast path.
+    this.probe = new PromptProbe(this.proc.pid, (this.proc as { ptsName?: string }).ptsName);
+    this.term.onTitleChange((title) => (this.title = title));
 
     // A real terminal answers the queries programs send it (cursor position, device
     // attributes, keyboard protocol). Without this the emulator stays mute and TUIs
@@ -210,6 +264,20 @@ export class Session {
     this.proc.write(data);
   }
 
+  /** The same, from a person in the web view. The agent hears about it on its next look. */
+  writeAsHuman(data: string) {
+    this.write(data);
+    this.humanTyped = true;
+  }
+
+  private async markInput(typed = "") {
+    await this.flush();
+    this.inputEcho = typed.split(/\r?\n/)[0].trim().slice(0, 30);
+    this.inputMark?.dispose();
+    this.inputMark = this.alternateScreen ? undefined : this.term.registerMarker(0);
+    this.inputLine = this.inputMark?.line ?? 0;
+  }
+
   /** Wait until the process has been quiet for `quietMs`, giving up after `maxMs`. */
   async settle(quietMs: number, maxMs = 3000) {
     const deadline = Date.now() + maxMs;
@@ -227,6 +295,13 @@ export class Session {
    */
   async type(text: string, enter = false, quietMs = 200) {
     await this.settle(quietMs);
+    await this.markInput(text);
+    // What a terminal does with a paste: a program that asked for bracketed paste gets several
+    // lines as one block, instead of having every newline taken as a submit.
+    if (/\r?\n/.test(text)) {
+      text = text.replace(/\r?\n/g, "\r");
+      if (this.term.modes.bracketedPasteMode) text = `\x1b[200~${text}\x1b[201~`;
+    }
     if (!enter || text === "") {
       this.write(enter ? "\r" : text);
       return;
@@ -240,6 +315,23 @@ export class Session {
     while (this.alive && this.outputCount === before && Date.now() < deadline) await sleep(20);
     await this.settle(80, 1000);
     this.write("\r");
+  }
+
+  /** Press keys in order, as a person would: not all in the same instant. */
+  async press(keys: string[]) {
+    const app = this.term.modes.applicationCursorKeysMode;
+    // Resolve every name first, so a typo in the third key does not leave two already pressed.
+    const sequences = keys.map((k) => keyToSequence(k, app));
+    // An interrupt is for a program that will not stop printing; do not wait for it to.
+    if (!/^[\x03\x04\x1a\x1c]/.test(sequences[0] ?? "")) await this.settle(100, 1000);
+    await this.markInput();
+    for (const [i, seq] of sequences.entries()) {
+      if (i === 0) this.write(seq);
+      // Only the first key anchors the wait: a last `down` at the end of a list draws nothing.
+      else if (this.alive) this.proc.write(seq);
+      // ESC then `[B` in one read is alt+down. Programs tell them apart by the pause.
+      if (i < sequences.length - 1) await sleep(seq === "\x1b" ? 120 : 15);
+    }
   }
 
   resize(cols: number, rows: number) {
@@ -284,6 +376,11 @@ export class Session {
   onData(listener: (chunk: string) => void) {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  onResize(listener: (size: { cols: number; rows: number }) => void) {
+    const sub = this.term.onResize(listener);
+    return () => sub.dispose();
   }
 
   /** Output history for a newly attached viewer. */
@@ -338,9 +435,13 @@ export class Session {
   /** The last `count` logical lines of scrollback + screen, unwrapping soft-wrapped rows. */
   async scrollback(count: number, attrs = false): Promise<string> {
     await this.flush();
+    return this.logicalLines(0, attrs).slice(-count).join("\n");
+  }
+
+  private logicalLines(from: number, attrs = false): string[] {
     const buf = this.term.buffer.active;
     const logical: string[] = [];
-    for (let y = 0; y < buf.length; y++) {
+    for (let y = from; y < buf.length; y++) {
       const line = buf.getLine(y);
       if (!line) continue;
       const text = renderLine(line, attrs);
@@ -348,7 +449,54 @@ export class Session {
       else logical.push(text);
     }
     while (logical.length && logical[logical.length - 1].trim() === "") logical.pop();
-    return logical.slice(-count).join("\n");
+    return logical;
+  }
+
+  /**
+   * Everything printed since the agent's last input, including what scrolled past the top of
+   * the screen — or null when that cannot be told apart from the rest of the screen, because
+   * the program moved the cursor back above it (`clear`, a redraw) or took the screen over.
+   */
+  async outputSinceInput(): Promise<string | null> {
+    await this.flush();
+    const buf = this.term.buffer.active;
+    if (!this.inputMark || this.alternateScreen) return null;
+    const cursor = buf.baseY + buf.cursorY;
+    let from = this.inputMark.line;
+    if (this.inputMark.isDisposed) {
+      // Erasing a line drops its marker, and a prompt that redraws itself does that. The line
+      // number still holds, until the scrollback is full and lines start falling off the top.
+      if (buf.length >= SCROLLBACK + this.rows) return null;
+      from = this.inputLine;
+    }
+    if (this.inputEcho) {
+      // Some prompts shrink once the line is submitted, which moves it up a row or two.
+      const top = Math.min(from, cursor);
+      const found = [0, 1, 2, 3, 4].find((up) => buf.getLine(top - up)?.translateToString(true).includes(this.inputEcho));
+      if (found === undefined) return null;
+      from = top - found;
+    }
+    if (from > cursor) return null;
+    while (from > 0 && buf.getLine(from)?.isWrapped) from--;
+    const lines = this.logicalLines(from);
+    let out = lines.slice(-OUTPUT_LINES).join("\n");
+    if (out.length > OUTPUT_CHARS) out = out.slice(-OUTPUT_CHARS);
+    if (lines.length <= OUTPUT_LINES && out.length < OUTPUT_CHARS) return out;
+    return `[… ${lines.length} lines in all, showing the end — read_screen with scrollback: ${lines.length} for the rest]\n${out}`;
+  }
+
+  /** Ask the tty whether the shell is reading its next line, and note what is in front. */
+  private async atPrompt() {
+    if (this.alternateScreen) {
+      this.foreground = this.proc.process;
+      return false;
+    }
+    await this.flush();
+    const buf = this.term.buffer.active;
+    const line = buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true, 0, buf.cursorX) ?? "";
+    const { foreground, ready } = await this.probe.check(this.proc.process, line);
+    this.foreground = foreground;
+    return ready;
   }
 
   /**
@@ -360,13 +508,33 @@ export class Session {
    * for the full timeout, and anchoring on nothing at all would return a screen
    * still showing the state from before the keystroke.
    */
-  async waitIdle(idleMs: number, timeoutMs: number): Promise<WaitResult> {
-    const deadline = Date.now() + timeoutMs;
+  async waitIdle(idleMs: number, timeoutMs: number, opts: IdleOptions = {}): Promise<WaitResult> {
+    const start = Date.now();
+    const deadline = start + timeoutMs;
+    const silentDeadline = Math.min(deadline, start + (opts.noOutputMs ?? timeoutMs));
+    let burst = -1;
+    let asked = 0;
+    this.foreground = "";
     while (true) {
       if (!this.alive) return { ok: true, reason: "exited" };
       const responded = this.outputCount > this.outputsAtLastInput;
-      if (responded && Date.now() - this.lastDataAt >= idleMs) return { ok: true, reason: "idle" };
-      if (Date.now() >= deadline) {
+      const quiet = Date.now() - this.lastDataAt;
+      const idle = responded && (opts.fromNow ? Math.min(quiet, Date.now() - start) : quiet) >= idleMs;
+      if (burst !== this.outputCount) {
+        burst = this.outputCount;
+        asked = 0;
+      }
+      // Ask at 100ms, 400ms and 1.6s of quiet rather than on every tick: the answer only
+      // changes when a command ends, and a command ending prints a prompt. Ask once more before
+      // settling for silence, so that the caller hears what is still running.
+      if (opts.prompt && responded && (idle || (asked < 3 && quiet >= PROMPT_QUIET_MS << (2 * asked)))) {
+        asked++;
+        const ready = await this.atPrompt();
+        if (burst !== this.outputCount) continue;
+        if (ready) return { ok: true, reason: "prompt" };
+      }
+      if (idle) return { ok: true, reason: "idle" };
+      if (Date.now() >= (responded ? deadline : silentDeadline)) {
         return responded
           ? { ok: false, reason: "timeout", note: "Still producing output — read the screen or wait again." }
           : {
@@ -375,7 +543,7 @@ export class Session {
               note: "Nothing has come back since your last input. Either the program is busy and silent, or the input did not register.",
             };
       }
-      await sleep(50);
+      await sleep(25);
     }
   }
 
@@ -408,10 +576,12 @@ export class Session {
       id: this.id,
       kind: "terminal" as const,
       command: [this.command, ...this.args].join(" "),
+      title: this.title,
       cwd: this.cwd,
       cols: this.cols,
       rows: this.rows,
       alive: this.alive,
+      busy: this.alive && Date.now() - this.lastDataAt < 1500,
       exitCode: this.exitCode,
       screen: this.alternateScreen ? "alternate" : "normal",
       startedAt: this.startedAt.toISOString(),
@@ -445,7 +615,6 @@ export class SessionManager {
       throw new Error(`Profile "${opts.profile}" is already open in ${holder.id} — keep using that session, or kill_session it first.`);
     }
     const id = `web-${++this.browserCounter}`;
-    // Loaded on demand: playwright is a large module and most sessions are terminals.
     const { BrowserSession } = await import("./browser.js");
     const session = await BrowserSession.launch(id, opts);
     this.browsers.set(id, session);
@@ -501,5 +670,3 @@ export class SessionManager {
     this.browsers.clear();
   }
 }
-
-export const hostname = os.hostname();

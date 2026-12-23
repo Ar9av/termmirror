@@ -366,3 +366,35 @@ test("a page that will not load says why without a call log", async (t) => {
   });
   await mgr.remove(b.id);
 });
+
+test("one call can fill a whole form, and says how far it got when a step fails", async (t) => {
+  if (!haveChrome) return t.skip("Chrome not installed");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { createServer } = await import("../src/mcp.js");
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await createServer(mgr, { noWeb: true }).server.connect(a);
+  const client = new Client({ name: "test", version: "0" });
+  await client.connect(b);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const res = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content: { text: string }[] };
+    return { isError: !!res.isError, text: res.content[0].text };
+  };
+
+  const session = /\[(web-\d+)\]/.exec((await call("browser_open", { url: PAGE, headless: true })).text)![1];
+  const filled = await call("browser_act", { session, kind: "type", target: "input", text: "Ada", then: [{ kind: "click", target: "button" }] });
+  assert.equal(filled.isError, false);
+  assert.match(filled.text, /heading "clicked"[^]*hi Ada/);
+
+  const failed = await call("browser_act", {
+    session,
+    kind: "type",
+    target: "input",
+    text: "Bob",
+    then: [{ kind: "click", target: "#nope" }, { kind: "type", target: "input", text: "never" }],
+  });
+  assert.equal(failed.isError, true);
+  assert.match(failed.text, /^action 2 of 3 \(click\) failed, the 1 before it ran: nothing matches "#nope"[^]*hi Bob/);
+  await client.close();
+  await mgr.remove(session);
+});

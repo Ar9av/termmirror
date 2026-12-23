@@ -57,14 +57,63 @@ test("query replies from a watching browser are not forwarded twice", async () =
   // cursor-position report. Neither should reach the program.
   viewer.ws.send(JSON.stringify({ type: "input", data: "\x1b[?1;2c" }));
   viewer.ws.send(JSON.stringify({ type: "input", data: "\x1b[24;80R" }));
+  // Vim asks about modes and terminal strings as well, and a stray reply lands as commands.
+  viewer.ws.send(JSON.stringify({ type: "input", data: "\x1b[?12;2$y" }));
+  viewer.ws.send(JSON.stringify({ type: "input", data: "\x1bP1$r2 q\x1b\\" }));
+  viewer.ws.send(JSON.stringify({ type: "input", data: "\x1b[O" }));
+  assert.equal(s.humanTyped, false);
   // A pasted line looks similar but is real input and must still go through.
   viewer.ws.send(JSON.stringify({ type: "input", data: "typed-anyway\r" }));
   await sleep(1200);
 
   const seen = viewer.output.join("");
-  assert.doesNotMatch(seen, /1;2c|24;80R/, "terminal replies must be dropped");
+  assert.doesNotMatch(seen, /1;2c|24;80R|12;2|2 q|\[O/, "terminal replies must be dropped");
   assert.match(seen, /typed-anyway/, "real typing must still reach the program");
 
   viewer.ws.close();
   await manager.remove(s.id);
+});
+
+test("pages from anywhere else are refused, since this port leads to a shell", async () => {
+  const s = manager.create({ command: "/bin/bash", args: ["--norc", "--noprofile"] });
+  const outcome = (headers: Record<string, string>) =>
+    new Promise<string>((resolve) => {
+      const ws = new WebSocket(`${web.url.replace("http", "ws")}/?session=${s.id}`, { headers });
+      ws.on("open", () => (ws.close(), resolve("open")));
+      ws.on("error", (err) => resolve(err.message));
+    });
+  assert.match(await outcome({ origin: "https://evil.example" }), /401/);
+  assert.match(await outcome({ host: "rebound.example" }), /401/);
+  assert.equal(await outcome({ origin: web.url }), "open");
+  assert.equal(await outcome({}), "open", "a client that is not a browser sends no Origin");
+  await manager.remove(s.id);
+});
+
+test("viewers hear about a resize, and the agent hears about a person typing", async () => {
+  const s = manager.create({ command: "/bin/bash", args: ["--norc", "--noprofile"], cols: 80, rows: 24 });
+  const viewer = connect(s.id);
+  await viewer.ready;
+  const resized = new Promise((r) =>
+    viewer.ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.type === "resize") r(msg);
+    }),
+  );
+  // A viewer has no say in the size: the agent is working at the one it chose.
+  viewer.ws.send(JSON.stringify({ type: "resize", cols: 30, rows: 10 }));
+  await sleep(100);
+  assert.equal(s.cols, 80);
+  s.resize(100, 30);
+  assert.deepEqual(await resized, { type: "resize", cols: 100, rows: 30 });
+
+  assert.equal(s.humanTyped, false);
+  viewer.ws.send(JSON.stringify({ type: "input", data: "x" }));
+  await sleep(100);
+  assert.equal(s.humanTyped, true);
+  viewer.ws.close();
+  await manager.remove(s.id);
+});
+
+test("serves the page and the terminal it needs", async () => {
+  for (const file of ["/", "/xterm.js", "/xterm.css"]) assert.equal((await fetch(web.url + file)).status, 200, file);
 });

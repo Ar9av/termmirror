@@ -9,16 +9,16 @@ challenge, `pdb`, `vim`, a package manager's configuration screen — and anothe
 termmirror keeps real PTY sessions open so an agent can work them the way a person does, one
 keystroke at a time, while a human can look over its shoulder and step in when needed.
 
-![One agent driving another agent's CLI, watched live in the browser](docs/driving-claude-code.jpg)
-
-*One agent driving a Claude Code session through termmirror — it accepted the trust prompt,
-asked a question, and read the answer off the screen. The browser view is live, and typing in
-it goes straight to the same terminal.*
-
 ![A vim session driven keystroke by keystroke](docs/driving-vim.jpg)
 
-*A full-screen TUI under the same tools: the agent opened `vim`, moved to the end of the
-file, entered insert mode, and typed a line.*
+*The web view: the agent opened `vim`, moved to the end of the file and typed a line. A Python
+REPL, a log being recorded and a browser are open alongside. Typing in the page goes straight
+to the same terminal.*
+
+![One agent driving another agent's CLI](docs/driving-claude-code.jpg)
+
+*One agent driving another: it accepted Claude Code's trust prompt, asked a question, and read
+the answer off the screen. (Taken with an earlier version of the web view.)*
 
 ## Features
 
@@ -26,8 +26,11 @@ file, entered insert mode, and typed a line.*
   screen state. No `tmux` or other external dependency.
 - **Built for TUIs.** Alternate-screen detection, key encoding for control and navigation
   keys, and scrollback that unwraps soft-wrapped lines.
-- **Reliable waiting.** `wait` returns once a program has responded *and* settled, so the
-  screen you read reflects your input rather than the state before it.
+- **One call per step.** Sending input waits for the program and returns what came of it. At a
+  shell prompt that is the command's own output, and nothing else on the screen.
+- **Fast when it can be, patient when it must be.** A finished shell command is recognised from
+  the terminal's own state in a few hundred milliseconds; anything else gets time to settle.
+- **Small.** Two dependencies, `node-pty` and `playwright-core`.
 - **Live web view.** Any session can be watched in the browser as it runs. Typing in the
   page goes straight to the PTY, so a human can take over and hand back.
 - **Agent-to-agent.** Designed so one agent can drive another agent's CLI through a
@@ -62,7 +65,7 @@ nothing on macOS and Windows, where node-pty ships a prebuilt binding.
 
 On Linux there is no prebuilt binding — node-pty compiles one from its own install script.
 With `ignore-scripts=true` (npm v12's default, and a common hardening setting) that is
-skipped silently, and the first session fails with `Failed to load native module: pty.node`.
+skipped silently, and `create_session` fails saying node-pty's native binding is missing.
 Build it once with `npm rebuild node-pty --foreground-scripts`, which needs `make`, `g++`
 and `python3`.
 
@@ -81,25 +84,30 @@ Any MCP client works; the server speaks stdio.
 
 ## Usage
 
-Two tools, used in this order:
+Every call that acts also waits, and returns the result:
 
 ```
-send_input  →  wait
+> send_input  session: term-1  text: "npm test"  enter: true
+
+[term-1: ready at the prompt]
+$ npm test
+12 passing
+$
 ```
 
-`wait` blocks until the program has responded and gone quiet, then returns the screen as it
-looks now — a screenshot, not a log of everything printed — so you see the state *after* your
-keystroke. `read_screen` reads it again, or reaches back into scrollback.
+The first line says where things stand: `ready at the prompt`, `idle`, `not finished after 30s`,
+`exited with code 1`. It also names a program that is still running, and says when a person has
+typed in the session since you last looked.
 
 ### Tools
 
 | Tool | Description |
 | --- | --- |
-| `create_session` | Starts a session (`$SHELL` by default, or any command) and returns its id plus a URL to watch it. |
-| `send_input` | Types text into a session, optionally submitting it with Enter. |
-| `send_keys` | Sends `ctrl+c`, `escape`, `tab`, arrow keys, `f1`–`f12`, `alt+X`, and similar. |
-| `read_screen` | Returns the visible screen as plain text; `scrollback` reaches into history, `attrs` marks highlighted (reverse-video) text so a TUI's selected row is visible. |
-| `wait` | Waits for the session to respond and settle (`idle`), or for text to appear (`pattern`), and returns the screen. |
+| `create_session` | Starts a session (`$SHELL` by default, or any command). Returns its id, its first screen and a URL to watch it. |
+| `send_input` | Types text, optionally submitting it with Enter, and returns the result. Several lines are pasted as one block. |
+| `send_keys` | Presses keys in order and returns the result: `ctrl+c`, `escape`, `shift+tab`, arrows, `f1`–`f12`, `alt+X`, `ctrl+right`. |
+| `read_screen` | Returns the visible screen without waiting; `scrollback` reaches into history, `attrs` marks highlighted (reverse-video) text so a TUI's selected row is visible. |
+| `wait` | Keeps waiting for something slow, or for text to appear (`pattern`), and returns the result. |
 | `list_sessions` | Lists all sessions, alive or exited, with watch URLs. |
 | `resize` | Changes the terminal dimensions. |
 | `start_recording` | Begins capturing the session's output in the background. |
@@ -107,21 +115,28 @@ keystroke. `read_screen` reads it again, or reaches back into scrollback.
 | `browser_open` | Launches a Chrome window the agent drives, and returns a URL to watch it. |
 | `browser_navigate` | Loads a URL and returns the page snapshot. |
 | `browser_snapshot` | Returns the page as an accessibility tree with a `[ref=eN]` per element. |
-| `browser_act` | Clicks, types, presses, hovers, selects, scrolls or uploads, and returns the new snapshot. |
+| `browser_act` | Clicks, types, presses, hovers, selects, scrolls or uploads, and returns the new snapshot. `then` runs more actions in the same call. |
 | `browser_tabs` | Lists, switches, opens and closes tabs. |
 | `browser_wait` | Waits for the network to settle, or for text to appear on the page. |
 | `kill_session` | Terminates a session, terminal or browser. |
 
 ### Waiting
 
-`idle` is the default and the right choice in most cases. Interactive programs redraw
-continuously while they work and fall silent when it is your turn, so silence is a reliable
-completion signal — including for spinners and TUIs that expose no prompt to match against.
-Increase `timeout` for slow operations. One call returns after at most 110 seconds — MCP
-clients abandon a tool call at around two minutes — so for longer work, wait again.
+A shell switches its terminal into a different mode while it reads a line, so when bash, zsh,
+fish or a Python prompt is waiting for you, termmirror knows it for certain and returns at once
+with everything printed since your input, up to the last 200 lines.
 
-A `no_output` result means nothing came back since your input: the program is either busy and
-silent, or the input never registered.
+Other programs give no such signal, so there it waits for silence and returns the screen.
+Interactive programs redraw while they work and fall silent when it is your turn. After
+something is submitted that takes 2 seconds of quiet; after a keystroke that only edits or
+navigates, 0.4 seconds. If a shell command has gone quiet without finishing, the first line says
+so and names it.
+
+A step gives up after `timeout` (30 seconds by default) and says so; call `wait` to carry on. One
+call returns after at most 110 seconds, because MCP clients abandon a tool call at around two
+minutes. Pass `wait: false` to send input without waiting at all.
+
+`nothing came back` means the program is either busy and silent, or ignored the input.
 
 Use `pattern` when the expected text is known. It matches against the whole screen, including
 your own echoed input, so wait for something the *program* prints rather than a marker you
@@ -138,7 +153,12 @@ The first session starts a local web server on port 7878, or the next free port 
 is already there — most often a termmirror that outlived its client. Open the URL returned by
 `create_session` to see the session live. Typing in the page writes directly to the PTY,
 which lets a human enter a password or answer a prompt the agent should not handle, then hand
-control back — no handoff protocol, just the same terminal from the other side.
+control back — no handoff protocol, just the same terminal from the other side. The agent is
+told that someone typed, though not what.
+
+The page shows the terminal at the size the agent chose and scales it to fit, so watching never
+changes what the agent sees. It answers only to pages it served itself, from this machine: other
+sites open in your browser cannot read a session or type into one.
 
 | Variable | Effect |
 | --- | --- |
@@ -153,7 +173,8 @@ A browser is the same kind of session as a terminal, under its own tools:
 browser_open  →  browser_act  →  (browser_act again)
 ```
 
-`browser_act` returns the page snapshot it produced, so one call per step is usually enough.
+`browser_act` returns the page snapshot it produced, so one call per step is usually enough. To
+fill in a form, list the remaining actions in `then` and get one snapshot at the end.
 The snapshot is an accessibility tree rather than a picture:
 
 ```
@@ -250,7 +271,7 @@ the screen — the same tools the MCP interface exposes, written out longhand.
 ## Development
 
 ```bash
-npm run build    # compile TypeScript to dist/
+npm run build    # compile to dist/ and bundle the server into dist/src/index.js
 npm test         # build, then run the test suite
 ```
 
